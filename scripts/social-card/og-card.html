@@ -1,0 +1,306 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Loom — social card</title>
+<style>
+  @font-face {
+    font-family: Inter; font-style: normal; font-weight: 100 900;
+    src: url(fonts/Inter-400.woff2) format('woff2');
+  }
+  @font-face {
+    font-family: "IBM Plex Mono"; font-style: normal; font-weight: 400;
+    src: url(fonts/IBMPlexMono-400.woff2) format('woff2');
+  }
+  @font-face {
+    font-family: "IBM Plex Mono"; font-style: normal; font-weight: 500;
+    src: url(fonts/IBMPlexMono-500.woff2) format('woff2');
+  }
+
+  :root {
+    --paper: #f4f2ec;
+    --card: #fffdf8;
+    --ink: #2b2a26;
+    --muted: #5f5b52;
+    --line: #e4e0d4;
+    --blue: #2f6fd0;
+    --honey: #f7ead7;
+    --honey-line: #e6d5b8;
+    --sage: #e9efe4;
+    --sage-line: #cfdcc6;
+    --sky: #e7eef7;
+    --sky-line: #c8d7ec;
+    --sans: Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
+    --mono: "IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 1200px; height: 630px; overflow: hidden; }
+  body {
+    font-family: var(--sans);
+    background: var(--paper);
+    color: var(--ink);
+    -webkit-font-smoothing: antialiased;
+    position: relative;
+  }
+
+  .bg { position: absolute; inset: 0; width: 1200px; height: 630px; }
+
+  .copy { position: absolute; left: 64px; top: 52px; width: 600px; }
+  .lockup { display: flex; align-items: center; gap: 14px; }
+  .mark { width: 44px; height: 44px; flex: 0 0 auto; filter: drop-shadow(0 2px 4px rgba(43,42,38,.16)); }
+  .wordmark { font-size: 32px; font-weight: 800; letter-spacing: -.04em; line-height: .95; }
+  .kicker {
+    margin-top: 6px; font-family: var(--mono); font-size: 10px; font-weight: 500;
+    letter-spacing: .21em; color: #8a867c; text-transform: uppercase;
+  }
+
+  h1 {
+    margin: 64px 0 0; font-size: 62px; line-height: 1.02; font-weight: 800;
+    letter-spacing: -.045em; max-width: 590px;
+  }
+  h1 .accent { color: var(--blue); }
+  .sub {
+    margin: 20px 0 0; width: 512px; font-size: 18px; line-height: 1.55;
+    color: #4f4b43; letter-spacing: -.008em;
+  }
+  .pills { display: flex; gap: 9px; margin-top: 32px; }
+  .pill {
+    font-family: var(--mono); font-size: 12px; font-weight: 500; letter-spacing: .005em;
+    padding: 8px 13px; border-radius: 999px; border: 1px solid var(--line);
+    background: rgba(255, 253, 248, .72); color: #4f4b43; white-space: nowrap;
+  }
+  .pill.primary { background: var(--ink); border-color: var(--ink); color: var(--paper); }
+  .pill.honey { background: var(--honey); border-color: var(--honey-line); color: #6a4d18; }
+  .pill.sage { background: var(--sage); border-color: var(--sage-line); color: #3c5233; }
+  .pill.sky { background: var(--sky); border-color: var(--sky-line); color: #2c4a70; }
+
+  .foot {
+    position: absolute; left: 64px; right: 64px; bottom: 34px;
+    padding-top: 13px; border-top: 1px solid #d9d3c4;
+    display: flex; justify-content: space-between; align-items: baseline;
+    font-family: var(--mono); font-size: 12.5px; color: var(--muted); letter-spacing: .01em;
+  }
+  .foot .host { color: #4f4b43; }
+
+  /* ---- board mock ---- */
+  .board {
+    position: absolute; left: 668px; top: 76px; width: 540px;
+    display: flex; gap: 12px; transform: rotate(-2deg); transform-origin: 0 0;
+    filter: drop-shadow(0 26px 46px rgba(43, 42, 38, .17));
+  }
+  .col {
+    width: 172px; flex: 0 0 172px; border-radius: 14px; padding: 10px 9px 12px;
+    border: 1px solid rgba(43, 42, 38, .07);
+    background: linear-gradient(180deg, rgba(255, 253, 248, .34), rgba(255, 253, 248, .10));
+  }
+  .col.honey { background: linear-gradient(180deg, var(--honey), rgba(247, 234, 215, .5)); border-color: var(--honey-line); }
+  .col.sage { background: linear-gradient(180deg, var(--sage), rgba(233, 239, 228, .5)); border-color: var(--sage-line); }
+  .col.sky { background: linear-gradient(180deg, var(--sky), rgba(231, 238, 247, .5)); border-color: var(--sky-line); }
+  .colhead { display: flex; align-items: center; gap: 6px; padding: 2px 3px 9px; }
+  .dot { width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto; }
+  .colhead .name {
+    font-family: var(--mono); font-size: 9.5px; font-weight: 500; letter-spacing: .14em;
+    color: #4f4b43; text-transform: uppercase;
+  }
+  .count {
+    margin-left: auto; font-family: var(--mono); font-size: 9.5px; color: var(--muted);
+    background: rgba(255, 253, 248, .66); border: 1px solid rgba(43, 42, 38, .08);
+    border-radius: 999px; padding: 1px 6px;
+  }
+
+  .c {
+    background: var(--card); border: 1px solid var(--line); border-radius: 12px;
+    padding: 11px 11px 12px; margin-bottom: 9px;
+    box-shadow: 0 1px 2px rgba(60, 55, 40, .07), 0 6px 14px rgba(60, 55, 40, .05);
+    position: relative;
+  }
+  .c.link { display: flex; gap: 9px; align-items: center; }
+  .fav {
+    width: 24px; height: 24px; border-radius: 7px; flex: 0 0 24px;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 800; color: #fff; letter-spacing: -.03em;
+  }
+  .c .t { font-size: 12.5px; font-weight: 600; letter-spacing: -.012em; line-height: 1.25; }
+  .c .u { margin-top: 2px; font-size: 10px; color: var(--muted); letter-spacing: .005em; }
+  .c .notehead { font-size: 12.5px; font-weight: 700; letter-spacing: -.012em; margin-bottom: 5px; }
+  .c .body { font-size: 10.5px; line-height: 1.5; color: #55514a; }
+  .c .body b { color: var(--ink); font-weight: 600; }
+  .c .body code {
+    font-family: var(--mono); font-size: 9.5px; background: rgba(43, 42, 38, .07);
+    border-radius: 4px; padding: 0 3px;
+  }
+  .todo { display: flex; flex-direction: column; gap: 6px; }
+  .todo .row { display: flex; align-items: center; gap: 7px; font-size: 10.5px; color: #4f4b43; }
+  .box {
+    width: 12px; height: 12px; border-radius: 3px; border: 1.4px solid #b8b2a3;
+    flex: 0 0 12px; display: flex; align-items: center; justify-content: center;
+  }
+  .box.on { background: var(--ink); border-color: var(--ink); color: var(--paper); font-size: 8px; line-height: 1; }
+  .row.done { color: #8a867c; text-decoration: line-through; }
+  .insert {
+    height: 2px; background: var(--blue); border-radius: 2px; margin: 1px 2px 10px;
+    position: relative; opacity: .85;
+  }
+  .insert::before {
+    content: ""; position: absolute; left: -2px; top: -2px; width: 6px; height: 6px;
+    border-radius: 50%; background: var(--blue);
+  }
+  .photo { width: 100%; height: 66px; border-radius: 8px; display: block; margin-bottom: 7px; }
+  .cap { font-size: 11px; font-weight: 600; letter-spacing: -.012em; }
+  .subcap { margin-top: 1px; font-size: 9.5px; color: var(--muted); }
+</style>
+</head>
+<body>
+  <svg class="bg" viewBox="0 0 1200 630" aria-hidden="true">
+    <defs>
+      <radialGradient id="warm" cx=".8" cy=".42" r=".6">
+        <stop offset="0" stop-color="#e8b96a" stop-opacity=".40"/>
+        <stop offset="1" stop-color="#e8b96a" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="cool" cx="1" cy="1" r=".5">
+        <stop offset="0" stop-color="#7fa07a" stop-opacity=".22"/>
+        <stop offset="1" stop-color="#7fa07a" stop-opacity="0"/>
+      </radialGradient>
+      <radialGradient id="bluewash" cx=".58" cy="0" r=".45">
+        <stop offset="0" stop-color="#4c8dff" stop-opacity=".08"/>
+        <stop offset="1" stop-color="#4c8dff" stop-opacity="0"/>
+      </radialGradient>
+      <pattern id="dots" width="24" height="24" patternUnits="userSpaceOnUse">
+        <circle cx="2" cy="2" r="1.15" fill="#2b2a26" fill-opacity=".11"/>
+      </pattern>
+      <linearGradient id="fade" x1="0" x2="1">
+        <stop offset="0" stop-color="#fff" stop-opacity="0"/>
+        <stop offset=".36" stop-color="#fff" stop-opacity="1"/>
+        <stop offset="1" stop-color="#fff" stop-opacity="1"/>
+      </linearGradient>
+      <mask id="fadeMask"><rect width="1200" height="630" fill="url(#fade)"/></mask>
+    </defs>
+    <rect width="1200" height="630" fill="#f4f2ec"/>
+    <rect width="1200" height="630" fill="url(#warm)"/>
+    <rect width="1200" height="630" fill="url(#cool)"/>
+    <rect width="1200" height="630" fill="url(#bluewash)"/>
+    <rect width="1200" height="630" fill="url(#dots)" mask="url(#fadeMask)"/>
+  </svg>
+
+  <div class="copy">
+    <div class="lockup">
+      <svg class="mark" viewBox="0 0 44 44" aria-hidden="true">
+        <rect width="44" height="44" rx="11.5" fill="#2b2a26"/>
+        <g stroke="#f4f2ec" stroke-width="2" stroke-linecap="round">
+          <path d="M13.5 10.5v23M22 10.5v23M30.5 10.5v23"/>
+        </g>
+        <g stroke="#e8b96a" stroke-width="2" stroke-linecap="round">
+          <path d="M9.5 17.5h25M9.5 26.5h25"/>
+        </g>
+        <path d="M9.5 22h25" stroke="#4c8dff" stroke-width="2" stroke-linecap="round"/>
+      </svg>
+      <div>
+        <div class="wordmark">loom</div>
+        <div class="kicker">Personal boards</div>
+      </div>
+    </div>
+
+    <h1>A board that loads<br><span class="accent">before you do.</span></h1>
+    <p class="sub">Self-hosted links, notes, todos and images. One small Go binary, SQLite, and no framework JavaScript.</p>
+
+    <div class="pills">
+      <span class="pill primary">Single binary</span>
+      <span class="pill honey">SQLite</span>
+      <span class="pill sage">No bundler</span>
+      <span class="pill sky">OIDC optional</span>
+    </div>
+  </div>
+
+  <div class="board" aria-hidden="true">
+    <section class="col honey">
+      <div class="colhead"><span class="dot" style="background:#e8b96a"></span><span class="name">Today</span><span class="count">4</span></div>
+      <div class="c link">
+        <span class="fav" style="background:#ff6600">Y</span>
+        <div><div class="t">Hacker News</div><div class="u">news.ycombinator.com</div></div>
+      </div>
+      <div class="insert"></div>
+      <div class="c">
+        <div class="notehead">Launch list</div>
+        <div class="todo">
+          <div class="row done"><span class="box on">✓</span>Ship the board</div>
+          <div class="row done"><span class="box on">✓</span>Write the changelog</div>
+          <div class="row"><span class="box"></span>Take the weekend off</div>
+        </div>
+      </div>
+      <div class="c link">
+        <span class="fav" style="background:#1f5fa8">W</span>
+        <div><div class="t">Weather</div><div class="u">weather.gov</div></div>
+      </div>
+      <div class="c">
+        <div class="body">Call mom back after lunch — she found the <b>old photos</b>.</div>
+      </div>
+    </section>
+
+    <section class="col sage">
+      <div class="colhead"><span class="dot" style="background:#7d9a6a"></span><span class="name">Reading</span><span class="count">4</span></div>
+      <div class="c">
+        <div class="notehead">Reading notes</div>
+        <div class="body">Finished <b>ch. 4</b> — the bit on checklists applies to Loom. Re-read with <code>coffee</code>.</div>
+      </div>
+      <div class="c link">
+        <span class="fav" style="background:#00add8">Go</span>
+        <div><div class="t">Go docs</div><div class="u">go.dev/doc</div></div>
+      </div>
+      <div class="c link">
+        <span class="fav" style="background:#6b4a2f">G</span>
+        <div><div class="t">Project Gutenberg</div><div class="u">gutenberg.org</div></div>
+      </div>
+      <div class="c">
+        <div class="notehead">Reading queue</div>
+        <div class="todo">
+          <div class="row done"><span class="box on">✓</span>Ribbonfarm</div>
+          <div class="row"><span class="box"></span>Gödel, Escher, Bach</div>
+          <div class="row"><span class="box"></span>The Timeless Way</div>
+        </div>
+      </div>
+    </section>
+
+    <section class="col sky">
+      <div class="colhead"><span class="dot" style="background:#6f9bd1"></span><span class="name">Ideas</span><span class="count">4</span></div>
+      <div class="c">
+        <svg class="photo" viewBox="0 0 164 72" preserveAspectRatio="none" aria-hidden="true">
+          <defs>
+            <linearGradient id="skyg" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#dbe7f6"/><stop offset="1" stop-color="#f6e7cf"/>
+            </linearGradient>
+            <linearGradient id="hillA" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#9db58a"/><stop offset="1" stop-color="#6f8a5c"/>
+            </linearGradient>
+            <linearGradient id="hillB" x1="0" y1="0" x2="0" y2="1">
+              <stop offset="0" stop-color="#7f9a6e"/><stop offset="1" stop-color="#55704a"/>
+            </linearGradient>
+          </defs>
+          <rect width="164" height="72" fill="url(#skyg)"/>
+          <circle cx="122" cy="20" r="9" fill="#f0c56f"/>
+          <path d="M0 53 L35 29 L63 51 L86 35 L121 55 L164 33 V72 H0 Z" fill="url(#hillA)"/>
+          <path d="M0 63 L31 47 L60 61 L94 43 L131 63 L164 51 V72 H0 Z" fill="url(#hillB)"/>
+        </svg>
+        <div class="cap">Ridge loop</div>
+        <div class="subcap">12 km · sunrise start</div>
+      </div>
+      <div class="c">
+        <div class="notehead">Cabin weekend</div>
+        <div class="body">Pack list: <b>lantern</b>, wool socks, firewood. Trailhead code <code>P7</code>.</div>
+      </div>
+      <div class="c link">
+        <span class="fav" style="background:#8a5a2b">R</span>
+        <div><div class="t">Ribbonfarm</div><div class="u">ribbonfarm.com</div></div>
+      </div>
+      <div class="c">
+        <div class="notehead">Shed rebuild</div>
+        <div class="body">Posts + roof this weekend. Budget <b>~$400</b>.</div>
+      </div>
+    </section>
+  </div>
+
+  <div class="foot">
+    <span class="host">your board, your machine</span>
+    <span>github.com/crueber/loom</span>
+  </div>
+</body>
+</html>

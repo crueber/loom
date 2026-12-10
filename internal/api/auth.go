@@ -12,9 +12,13 @@
 package api
 
 import (
+	"crypto/subtle"
 	"fmt"
+	"log"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -22,14 +26,29 @@ import (
 	"github.com/crueber/loom/internal/model"
 )
 
-// authEnabled loads settings; on store error auth stays off (fail open
-// keeps today's behavior rather than locking the server out).
+// authSettings loads the OIDC settings. It fails CLOSED: a store error
+// is treated as auth-enabled, so a broken store can never silently
+// downgrade the whole server to anonymous open mode. Routes that can
+// answer explicitly use authSettingsOr503.
 func (h *Handler) authSettings() model.AuthSettings {
 	s, err := h.Store.GetAuthSettings()
 	if err != nil {
-		return model.AuthSettings{}
+		log.Printf("api: load auth settings: %v", err)
+		return model.AuthSettings{Enabled: true, RequireAuth: true}
 	}
 	return s
+}
+
+// authSettingsOr503 loads settings and answers 503 on a store error,
+// for routes whose authorization decision depends on them.
+func (h *Handler) authSettingsOr503(w http.ResponseWriter) (model.AuthSettings, bool) {
+	s, err := h.Store.GetAuthSettings()
+	if err != nil {
+		log.Printf("api: load auth settings: %v", err)
+		writeErr(w, http.StatusServiceUnavailable, "auth settings unavailable")
+		return model.AuthSettings{}, false
+	}
+	return s, true
 }
 
 // CurrentUser resolves the session cookie to a user (nil when anonymous
@@ -95,7 +114,13 @@ func canAdmin(s model.AuthSettings, board model.Board, user *model.User) bool {
 	if user == nil {
 		return false
 	}
-	return board.OwnerID == "" || board.OwnerID == user.ID
+	if board.OwnerID == "" {
+		// Legacy unowned boards are claimed by the first admin login;
+		// until then only an admin may change their visibility, delete
+		// them or manage members (any session could previously).
+		return user.IsAdmin
+	}
+	return board.OwnerID == user.ID
 }
 
 // boardRole loads the user's membership role ("" = none).
@@ -155,7 +180,10 @@ func (h *Handler) authStatus(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	s := h.authSettings()
+	s, ok := h.authSettingsOr503(w)
+	if !ok {
+		return
+	}
 	user := h.CurrentUser(r)
 	out := map[string]any{
 		"enabled":       s.Enabled,
@@ -196,7 +224,8 @@ func (h *Handler) mePrefs(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		p, err := h.Store.GetUserPrefs(user.ID)
 		if err != nil {
-			writeErr(w, 500, err.Error())
+			log.Printf("api: get user prefs: %v", err)
+			writeErr(w, 500, "could not load preferences")
 			return
 		}
 		writeJSON(w, 200, p)
@@ -211,7 +240,8 @@ func (h *Handler) mePrefs(w http.ResponseWriter, r *http.Request) {
 		}
 		cur, err := h.Store.GetUserPrefs(user.ID)
 		if err != nil {
-			writeErr(w, 500, err.Error())
+			log.Printf("api: get user prefs: %v", err)
+			writeErr(w, 500, "could not load preferences")
 			return
 		}
 		if body.Theme != nil {
@@ -225,7 +255,8 @@ func (h *Handler) mePrefs(w http.ResponseWriter, r *http.Request) {
 		}
 		stored, err := h.Store.UpdateUserPrefs(user.ID, cur.Normalize())
 		if err != nil {
-			writeErr(w, 500, err.Error())
+			log.Printf("api: update user prefs: %v", err)
+			writeErr(w, 500, "could not save preferences")
 			return
 		}
 		writeJSON(w, 200, stored)
@@ -234,33 +265,100 @@ func (h *Handler) mePrefs(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// settingsGate allows open editing while auth is disabled (so the admin
-// can enable OIDC purely via the UI) and requires a session once on.
-func (h *Handler) settingsGate(w http.ResponseWriter, r *http.Request, s model.AuthSettings) *model.User {
-	if !s.Enabled {
-		return h.CurrentUser(r)
+// isLoopbackRequest reports a request that reached the server directly
+// over loopback, with no proxy headers that could forge the origin.
+func isLoopbackRequest(r *http.Request) bool {
+	if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("X-Real-IP") != "" || r.Header.Get("Forwarded") != "" {
+		return false
 	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// setupTokenMatches reports whether the caller supplied the explicit
+// first-time setup token. It lets an operator set up a fresh container
+// from a non-loopback browser/curl without reopening anonymous settings:
+//
+//	LOOM_SETUP_TOKEN=… loom …
+//	curl -H 'X-Loom-Setup-Token: …' -X PUT …/api/auth/settings
+//
+// The token is only consulted for bootstrap (auth disabled, no admin).
+func setupTokenMatches(r *http.Request) bool {
+	want := os.Getenv("LOOM_SETUP_TOKEN")
+	if want == "" {
+		return false
+	}
+	got := r.Header.Get("X-Loom-Setup-Token")
+	return subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
+}
+
+// settingsGate authorizes the OIDC settings endpoints.
+//
+//   - auth enabled: an authenticated ADMIN session is required.
+//   - auth disabled: first-time bootstrap is allowed only while no
+//     admin exists AND the request reached us directly over loopback,
+//     OR it carries the explicit LOOM_SETUP_TOKEN. This gating is
+//     deliberate: before OIDC is enabled there is no login to prove
+//     identity, so a LAN/reverse-proxy caller could otherwise point the
+//     issuer at their own IdP and take over the instance. An existing
+//     admin session also passes.
+//
+// It writes the response and returns ok=false when the caller is
+// rejected, including 503 when admin count cannot be read.
+func (h *Handler) settingsGate(w http.ResponseWriter, r *http.Request, s model.AuthSettings) (*model.User, bool) {
 	user := h.CurrentUser(r)
+	if s.Enabled {
+		if user == nil {
+			writeErr(w, http.StatusUnauthorized, "login required")
+			return nil, false
+		}
+		if !user.IsAdmin {
+			writeErr(w, http.StatusForbidden, "admin required")
+			return nil, false
+		}
+		return user, true
+	}
+	if user != nil && user.IsAdmin {
+		return user, true
+	}
+	n, err := h.Store.CountAdmins()
+	if err != nil {
+		log.Printf("api: count admins: %v", err)
+		writeErr(w, http.StatusServiceUnavailable, "auth settings unavailable")
+		return nil, false
+	}
+	if n == 0 && (isLoopbackRequest(r) || setupTokenMatches(r)) {
+		return user, true
+	}
 	if user == nil {
 		writeErr(w, http.StatusUnauthorized, "login required")
-		return nil
+	} else {
+		writeErr(w, http.StatusForbidden, "admin required")
 	}
-	return user
+	return nil, false
 }
 
 func (h *Handler) authSettingsRoute(w http.ResponseWriter, r *http.Request) {
-	s := h.authSettings()
+	s, ok := h.authSettingsOr503(w)
+	if !ok {
+		return
+	}
 	switch r.Method {
 	case http.MethodGet:
-		if h.settingsGate(w, r, s) == nil && s.Enabled {
+		if _, ok := h.settingsGate(w, r, s); !ok {
 			return
 		}
 		v := s.Sanitized()
-		v.CallbackURL = effectiveCallbackURL(s, r)
+		if cb, ok := effectiveCallbackURL(s, r); ok {
+			v.CallbackURL = cb
+		}
 		writeJSON(w, 200, v)
 	case http.MethodPut:
-		user := h.settingsGate(w, r, s)
-		if user == nil && s.Enabled {
+		if _, ok := h.settingsGate(w, r, s); !ok {
 			return
 		}
 		var body struct {
@@ -293,10 +391,16 @@ func (h *Handler) authSettingsRoute(w http.ResponseWriter, r *http.Request) {
 		if body.PublicURL != nil {
 			norm, err := normalizePublicURL(*body.PublicURL)
 			if err != nil {
-				writeErr(w, http.StatusBadRequest, err.Error())
+				writeErr(w, http.StatusBadRequest, "public_url must be an http(s) URL")
 				return
 			}
 			next.PublicURL = norm
+		}
+		if next.Issuer != "" {
+			if err := auth.ValidateIssuer(next.Issuer); err != nil {
+				writeErr(w, http.StatusBadRequest, "issuer must be an https:// URL")
+				return
+			}
 		}
 		if next.Enabled && (next.Issuer == "" || next.ClientID == "" || next.ClientSecret == "") {
 			writeErr(w, http.StatusBadRequest, "issuer, client ID and secret are required to enable auth")
@@ -304,11 +408,14 @@ func (h *Handler) authSettingsRoute(w http.ResponseWriter, r *http.Request) {
 		}
 		stored, err := h.Store.UpdateAuthSettings(next)
 		if err != nil {
-			writeErr(w, 500, err.Error())
+			log.Printf("api: update auth settings: %v", err)
+			writeErr(w, 500, "could not save settings")
 			return
 		}
 		v := stored.Sanitized()
-		v.CallbackURL = effectiveCallbackURL(stored, r)
+		if cb, ok := effectiveCallbackURL(stored, r); ok {
+			v.CallbackURL = cb
+		}
 		writeJSON(w, 200, v)
 	default:
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -323,8 +430,11 @@ func (h *Handler) authTest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	s := h.authSettings()
-	if h.settingsGate(w, r, s) == nil && s.Enabled {
+	s, ok := h.authSettingsOr503(w)
+	if !ok {
+		return
+	}
+	if _, ok := h.settingsGate(w, r, s); !ok {
 		return
 	}
 	var body struct {
@@ -344,11 +454,9 @@ func (h *Handler) authTest(w http.ResponseWriter, r *http.Request) {
 	// test is discovery-only and the secret is never logged or echoed.
 	d, err := auth.Discover(issuer)
 	if err != nil {
+		// Admin-only diagnostic: surface why the test failed, but never
+		// the secret (it is not part of err).
 		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": err.Error()})
-		return
-	}
-	if strings.TrimRight(strings.TrimSpace(d.Issuer), "/") != issuer {
-		writeJSON(w, http.StatusBadGateway, map[string]any{"ok": false, "error": "discovery issuer mismatch"})
 		return
 	}
 	writeJSON(w, 200, map[string]any{
@@ -359,9 +467,13 @@ func (h *Handler) authTest(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func callbackBaseURL(r *http.Request) string {
+// requestBaseURL derives a base URL from the request for DISPLAY only
+// (settings when auth is disabled). Host / X-Forwarded-Proto are
+// attacker-controlled, so this value is never used to build a login
+// redirect once auth is enabled.
+func requestBaseURL(r *http.Request) string {
 	scheme := "http"
-	if r.TLS != nil || r.Header.Get("X-Forwarded-Proto") == "https" {
+	if r.TLS != nil {
 		scheme = "https"
 	}
 	return scheme + "://" + r.Host
@@ -381,14 +493,20 @@ func normalizePublicURL(raw string) (string, error) {
 	return v, nil
 }
 
-// effectiveCallbackURL prefers the configured public base URL and
-// falls back to the request-derived base (reverse-proxy safe).
-func effectiveCallbackURL(s model.AuthSettings, r *http.Request) string {
+// effectiveCallbackURL prefers the configured public base URL. When
+// auth is enabled an explicit public_url is REQUIRED: deriving the
+// redirect URI from the request Host (or X-Forwarded-Proto) would let
+// an attacker who controls those headers redirect the code/state.
+// With auth disabled it may still derive a display-only value.
+func effectiveCallbackURL(s model.AuthSettings, r *http.Request) (string, bool) {
 	base := strings.TrimSpace(s.PublicURL)
 	if base == "" {
-		base = callbackBaseURL(r)
+		if s.Enabled {
+			return "", false
+		}
+		base = requestBaseURL(r)
 	}
-	return strings.TrimRight(base, "/") + "/api/auth/callback"
+	return strings.TrimRight(base, "/") + "/api/auth/callback", true
 }
 
 func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
@@ -396,7 +514,10 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	s := h.authSettings()
+	s, ok := h.authSettingsOr503(w)
+	if !ok {
+		return
+	}
 	if !s.Enabled {
 		writeErr(w, http.StatusBadRequest, "auth is not enabled")
 		return
@@ -405,28 +526,41 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "OIDC is not configured")
 		return
 	}
+	redirectURI, ok := effectiveCallbackURL(s, r)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "public_url must be configured before login")
+		return
+	}
 	d, err := auth.Discover(s.Issuer)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		log.Printf("api: OIDC discovery: %v", err)
+		writeErr(w, http.StatusBadGateway, "authentication provider unavailable")
 		return
 	}
 	state, err := auth.NewState()
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		log.Printf("api: OIDC state: %v", err)
+		writeErr(w, 500, "could not start login")
 		return
 	}
 	verifier, err := auth.NewVerifier()
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		log.Printf("api: OIDC verifier: %v", err)
+		writeErr(w, 500, "could not start login")
 		return
 	}
 	nonce, err := auth.NewState()
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		log.Printf("api: OIDC nonce: %v", err)
+		writeErr(w, 500, "could not start login")
 		return
 	}
-	redirectURI := effectiveCallbackURL(s, r)
-	h.pending().Create(state, verifier, nonce, redirectURI)
+	if !h.pending().Create(state, verifier, nonce, redirectURI) {
+		writeErr(w, http.StatusServiceUnavailable, "too many pending logins")
+		return
+	}
+	secure := auth.SecureRequest(r, s.PublicURL)
+	auth.SetStateCookie(w, state, secure)
 	http.Redirect(w, r, auth.LoginURL(d, s.ClientID, redirectURI, state, nonce, auth.ChallengeS256(verifier)), http.StatusFound)
 }
 
@@ -435,57 +569,84 @@ func (h *Handler) callback(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	s := h.authSettings()
+	s, ok := h.authSettingsOr503(w)
+	if !ok {
+		return
+	}
 	if !s.Enabled {
 		writeErr(w, http.StatusBadRequest, "auth is not enabled")
 		return
 	}
+	secure := auth.SecureRequest(r, s.PublicURL)
+	// The state cookie is one-shot: clear it on every callback attempt.
+	defer auth.ClearStateCookie(w, secure)
 	q := r.URL.Query()
 	if q.Get("error") != "" {
-		writeErr(w, http.StatusBadRequest, "provider: "+q.Get("error"))
+		writeErr(w, http.StatusBadRequest, "login was cancelled or rejected")
 		return
 	}
-	pend, ok := h.pending().Consume(q.Get("state"))
+	state := q.Get("state")
+	if !auth.StateCookieMatches(r, state) {
+		writeErr(w, http.StatusBadRequest, "login state mismatch")
+		return
+	}
+	pend, ok := h.pending().Consume(state)
 	if !ok {
 		writeErr(w, http.StatusBadRequest, "unknown or expired login")
 		return
 	}
 	d, err := auth.Discover(s.Issuer)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		log.Printf("api: OIDC discovery: %v", err)
+		writeErr(w, http.StatusBadGateway, "authentication provider unavailable")
 		return
 	}
 	idToken, err := auth.Exchange(d.TokenEndpoint, s.ClientID, s.ClientSecret, q.Get("code"), pend.Verifier, pend.RedirectURI)
 	if err != nil {
-		writeErr(w, http.StatusBadGateway, err.Error())
+		log.Printf("api: OIDC token exchange: %v", err)
+		writeErr(w, http.StatusBadGateway, "authentication provider unavailable")
 		return
 	}
 	id, err := auth.VerifyIDToken(d.JwksURI, d.Issuer, s.ClientID, idToken, pend.Nonce)
 	if err != nil {
-		writeErr(w, http.StatusUnauthorized, "bad id_token: "+err.Error())
+		log.Printf("api: OIDC id_token: %v", err)
+		writeErr(w, http.StatusUnauthorized, "login rejected")
 		return
 	}
 	user, err := h.Store.UpsertUserBySubject(s.Issuer, id.Subject, id.Email, id.Name)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		log.Printf("api: upsert user: %v", err)
+		writeErr(w, 500, "could not complete sign-in")
 		return
 	}
 	user, err = syncAdminOnLogin(h.Store, user, id.Groups)
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		log.Printf("api: admin sync: %v", err)
+		writeErr(w, 500, "could not complete sign-in")
 		return
+	}
+	// The first admin login claims legacy unowned boards once. The
+	// store makes this idempotent; a non-admin never claims them.
+	if user.IsAdmin {
+		if _, err := h.Store.ClaimUnownedBoards(user.ID); err != nil {
+			log.Printf("api: claim unowned boards: %v", err)
+			writeErr(w, 500, "could not complete sign-in")
+			return
+		}
 	}
 	raw, hash, err := auth.MintToken()
 	if err != nil {
-		writeErr(w, 500, err.Error())
+		log.Printf("api: mint session token: %v", err)
+		writeErr(w, 500, "could not complete sign-in")
 		return
 	}
 	exp := time.Now().Add(auth.SessionTTL)
 	if _, err := h.Store.CreateSession(user.ID, hash, exp); err != nil {
-		writeErr(w, 500, err.Error())
+		log.Printf("api: create session: %v", err)
+		writeErr(w, 500, "could not complete sign-in")
 		return
 	}
-	auth.SetSessionCookie(w, raw, exp)
+	auth.SetSessionCookie(w, raw, exp, secure)
 	http.Redirect(w, r, "/", http.StatusFound)
 }
 
@@ -520,7 +681,20 @@ func syncAdminOnLogin(st interface {
 		return st.SetUserAdmin(user.ID, true)
 	}
 	if user.IsAdmin && n > 1 {
-		return st.SetUserAdmin(user.ID, false)
+		updated, err := st.SetUserAdmin(user.ID, false)
+		if err != nil {
+			return user, err
+		}
+		// A demoted admin must not keep a session that the UI still
+		// treats as admin-capable. Revoke every session for that user
+		// when the store supports it (optional interface, no store
+		// signature change required).
+		if rv, ok := st.(interface{ DeleteUserSessions(string) error }); ok {
+			if err := rv.DeleteUserSessions(user.ID); err != nil {
+				return updated, err
+			}
+		}
+		return updated, nil
 	}
 	return user, nil
 }
@@ -530,10 +704,16 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	// Fail-closed settings only affect the Secure flag here; logout must
+	// still succeed even if the store is unhappy.
+	secure := auth.SecureRequest(r, h.authSettings().PublicURL)
 	if raw := auth.TokenFromRequest(r); raw != "" {
-		_ = h.Store.DeleteSession(auth.HashToken(raw))
+		if err := h.Store.DeleteSession(auth.HashToken(raw)); err != nil {
+			log.Printf("api: delete session: %v", err)
+		}
 	}
-	auth.ClearSessionCookie(w)
+	auth.ClearSessionCookie(w, secure)
+	auth.ClearStateCookie(w, secure)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -561,7 +741,8 @@ func (h *Handler) boardMembers(w http.ResponseWriter, r *http.Request, id, sub s
 		case http.MethodGet:
 			members, err := h.Store.ListBoardMembers(id)
 			if err != nil {
-				writeErr(w, 500, err.Error())
+				log.Printf("api: list members %s: %v", id, err)
+				writeErr(w, 500, "could not list members")
 				return
 			}
 			// Enrich with email/name so the share dialog can show people,
@@ -608,7 +789,8 @@ func (h *Handler) boardMembers(w http.ResponseWriter, r *http.Request, id, sub s
 			}
 			m, err := h.Store.SetBoardMember(id, uid, body.Role)
 			if err != nil {
-				writeErr(w, http.StatusBadRequest, err.Error())
+				log.Printf("api: set member %s/%s: %v", id, uid, err)
+				writeErr(w, http.StatusBadRequest, "could not set member role")
 				return
 			}
 			writeJSON(w, 201, m)
@@ -632,13 +814,15 @@ func (h *Handler) boardMembers(w http.ResponseWriter, r *http.Request, id, sub s
 		}
 		m, err := h.Store.SetBoardMember(id, uid, body.Role)
 		if err != nil {
-			writeErr(w, http.StatusBadRequest, err.Error())
+			log.Printf("api: set member %s/%s: %v", id, uid, err)
+			writeErr(w, http.StatusBadRequest, "could not set member role")
 			return
 		}
 		writeJSON(w, 200, m)
 	case http.MethodDelete:
 		if err := h.Store.RemoveBoardMember(id, uid); err != nil {
-			writeErr(w, http.StatusNotFound, err.Error())
+			log.Printf("api: remove member %s/%s: %v", id, uid, err)
+			writeErr(w, http.StatusNotFound, "member not found")
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)

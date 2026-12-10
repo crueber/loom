@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/crueber/loom/internal/store"
 )
@@ -108,19 +110,118 @@ func TestLinkMetaMethodAndAuth(t *testing.T) {
 
 func TestBlockedIP(t *testing.T) {
 	blocked := []string{
+		// IPv4 private/reserved/special.
 		"127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.0.1", "169.254.169.254",
-		"100.64.0.1", "0.0.0.0", "224.0.0.1", "::1", "fe80::1", "fd00::1", "ff02::1",
+		"100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255",
+		"192.88.99.1", "240.0.0.1", "198.18.0.1", "192.0.2.1",
+		"198.51.100.7", "203.0.113.9", "192.0.0.8",
+		// IPv6 loopback/link-local/unique-local/multicast/docs.
+		"::1", "::", "fe80::1", "fd00::1", "fc00::1", "ff02::1", "2001:db8::1",
+		// IPv6 transition mechanisms that can encode IPv4 targets.
+		"64:ff9b::1", "2002::1", "2001::1", "100::1",
+		// IPv4-mapped loopback must not slip through as IPv6.
+		"::ffff:127.0.0.1", "::ffff:10.0.0.1",
 	}
 	for _, raw := range blocked {
 		if ip := net.ParseIP(raw); !blockedIP(ip) {
 			t.Errorf("%s should be blocked", raw)
 		}
 	}
-	allowed := []string{"93.184.216.34", "8.8.8.8", "2606:4700:4700::1111"}
+	allowed := []string{
+		"93.184.216.34", "8.8.8.8", "1.1.1.1",
+		"2606:4700:4700::1111", "2a00:1450:4001:80f::200e",
+	}
 	for _, raw := range allowed {
 		if ip := net.ParseIP(raw); blockedIP(ip) {
 			t.Errorf("%s should be allowed", raw)
 		}
+	}
+}
+
+func TestCheckLinkURLPorts(t *testing.T) {
+	allowed := []string{
+		"http://example.com/",
+		"http://example.com:80/",
+		"https://example.com:443/page",
+	}
+	for _, raw := range allowed {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("%q: %v", raw, err)
+		}
+		if err := checkLinkURL(u); err != nil {
+			t.Errorf("%q should be allowed: %v", raw, err)
+		}
+	}
+	for _, raw := range []string{
+		"http://example.com:8080/",
+		"https://example.com:22/",
+		"http://example.com:25/",
+	} {
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("%q: %v", raw, err)
+		}
+		if err := checkLinkURL(u); err == nil {
+			t.Errorf("%q should be rejected", raw)
+		}
+	}
+}
+
+func TestSafeDialContextBlocksPorts(t *testing.T) {
+	// The port check happens before any DNS lookup.
+	if _, err := safeDialContext(context.Background(), "tcp", "example.com:22"); err == nil {
+		t.Fatal("port 22 should be blocked before dialing")
+	}
+}
+
+func TestLinkMetaRateLimit(t *testing.T) {
+	var fetched int
+	withLinkTitle(t, func(string) (string, error) { fetched++; return "x", nil })
+	h := newLinkMetaHandler(t)
+	oldRate, oldBurst := linkMetaLimiter.rate, linkMetaLimiter.burst
+	linkMetaLimiter.reset()
+	linkMetaLimiter.rate = 0
+	linkMetaLimiter.burst = 1
+	t.Cleanup(func() {
+		linkMetaLimiter.rate, linkMetaLimiter.burst = oldRate, oldBurst
+		linkMetaLimiter.reset()
+	})
+
+	if w := linkMetaRequest(t, h, "https://example.com/one"); w.Code != http.StatusOK {
+		t.Fatalf("first lookup: %d, want 200", w.Code)
+	}
+	if w := linkMetaRequest(t, h, "https://example.com/two"); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("second lookup: %d, want 429", w.Code)
+	}
+	if fetched != 1 {
+		t.Fatalf("fetched %d times, want 1 (budget must cap outbound work)", fetched)
+	}
+}
+
+func TestRateLimiterRefillsAndBounds(t *testing.T) {
+	l := newRateLimiter(1, 2)
+	now := time.Unix(1700000000, 0)
+	l.now = func() time.Time { return now }
+	if !l.allow("a") || !l.allow("a") {
+		t.Fatal("burst tokens should be available")
+	}
+	if l.allow("a") {
+		t.Fatal("third call within the same instant must be limited")
+	}
+	now = now.Add(time.Second)
+	if !l.allow("a") {
+		t.Fatal("one token should refill after a second")
+	}
+	// Rotating keys must not grow the map past the cap.
+	for i := 0; i < rateLimiterMaxKeys+50; i++ {
+		l.allow(string(rune(i)))
+	}
+	l.mu.Lock()
+	n := len(l.buckets)
+	l.mu.Unlock()
+	if n > rateLimiterMaxKeys {
+		t.Fatalf("bucket map grew to %d, cap %d", n, rateLimiterMaxKeys)
 	}
 }
 

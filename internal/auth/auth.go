@@ -13,14 +13,17 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"math/big"
+	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -32,7 +35,85 @@ const SessionCookie = "loom_session"
 // SessionTTL is how long a login session lasts.
 const SessionTTL = 30 * 24 * time.Hour
 
-var httpClient = &http.Client{Timeout: 10 * time.Second}
+// StateCookie binds an in-flight OIDC login to the browser that started
+// it. It holds the SHA-256 hash of the state value, never the value.
+const StateCookie = "loom_oidc_state"
+
+// stateTTL is how long a pending login (and its state cookie) is valid.
+const stateTTL = 10 * time.Minute
+
+// maxPendingLogins caps the in-memory pending-login map so an
+// unauthenticated caller can never grow it without bound.
+const maxPendingLogins = 512
+
+// AllowInsecureHTTP permits plain-http OIDC issuers/endpoints for local
+// development (a stub provider on loopback). Off by default; enable with
+// LOOM_OIDC_INSECURE_HTTP=1. Even then, plain http is limited to
+// loopback hosts.
+var AllowInsecureHTTP = os.Getenv("LOOM_OIDC_INSECURE_HTTP") == "1"
+
+var httpClient = &http.Client{
+	Timeout: 10 * time.Second,
+	// OIDC metadata/token/jwks requests never follow redirects: a
+	// redirect could downgrade https or bounce to an internal address.
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+// isLoopbackHost reports localhost/loopback host names.
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// checkEndpointURL requires an absolute https URL (or plain http to a
+// loopback host while AllowInsecureHTTP is on). Userinfo is rejected so
+// credentials can never be smuggled into a provider URL.
+func checkEndpointURL(raw, what string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return fmt.Errorf("%s is not a valid URL", what)
+	}
+	if u.Host == "" || u.User != nil {
+		return fmt.Errorf("%s must be an absolute URL", what)
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return nil
+	case "http":
+		if !AllowInsecureHTTP {
+			return fmt.Errorf("%s must use https", what)
+		}
+		if !isLoopbackHost(u.Hostname()) {
+			return fmt.Errorf("%s may use http only for loopback development hosts", what)
+		}
+		return nil
+	default:
+		return fmt.Errorf("%s must use https", what)
+	}
+}
+
+// ValidateIssuer checks an issuer URL against the same policy Discover
+// enforces, so settings cannot store a value login would reject.
+func ValidateIssuer(issuer string) error {
+	return checkEndpointURL(strings.TrimRight(strings.TrimSpace(issuer), "/"), "issuer")
+}
+
+// SecureRequest reports whether cookies for this request must carry the
+// Secure flag: TLS terminated at the server, or an https public URL
+// configured for a TLS-terminating proxy. X-Forwarded-Proto is NOT
+// trusted on its own.
+func SecureRequest(r *http.Request, publicURL string) bool {
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(publicURL)), "https://") {
+		return true
+	}
+	return r.TLS != nil
+}
 
 // Discovery is the subset of the OIDC discovery document we need.
 type Discovery struct {
@@ -42,15 +123,16 @@ type Discovery struct {
 	JwksURI               string `json:"jwks_uri"`
 }
 
-// Discover fetches {issuer}/.well-known/openid-configuration.
+// Discover fetches {issuer}/.well-known/openid-configuration and
+// validates that the document belongs to that issuer and that every
+// endpoint it advertises is an acceptable (https) URL.
 func Discover(issuer string) (*Discovery, error) {
 	issuer = strings.TrimRight(strings.TrimSpace(issuer), "/")
 	if issuer == "" {
 		return nil, fmt.Errorf("issuer is required")
 	}
-	u, err := url.Parse(issuer)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
-		return nil, fmt.Errorf("issuer must be an http(s) URL")
+	if err := checkEndpointURL(issuer, "issuer"); err != nil {
+		return nil, err
 	}
 	resp, err := httpClient.Get(issuer + "/.well-known/openid-configuration")
 	if err != nil {
@@ -70,6 +152,18 @@ func Discover(issuer string) (*Discovery, error) {
 	}
 	if d.AuthorizationEndpoint == "" || d.TokenEndpoint == "" || d.JwksURI == "" {
 		return nil, fmt.Errorf("discovery document missing endpoints")
+	}
+	if strings.TrimRight(strings.TrimSpace(d.Issuer), "/") != issuer {
+		return nil, fmt.Errorf("discovery issuer mismatch")
+	}
+	for what, raw := range map[string]string{
+		"authorization_endpoint": d.AuthorizationEndpoint,
+		"token_endpoint":         d.TokenEndpoint,
+		"jwks_uri":               d.JwksURI,
+	} {
+		if err := checkEndpointURL(raw, what); err != nil {
+			return nil, err
+		}
 	}
 	return &d, nil
 }
@@ -112,23 +206,78 @@ type Logins struct {
 // NewLogins returns an empty pending-login tracker.
 func NewLogins() *Logins { return &Logins{m: map[string]Pending{}} }
 
-// Create stores a pending login for state.
-func (l *Logins) Create(state, verifier, nonce, redirectURI string) {
+// pruneLocked drops expired entries. Callers hold l.mu.
+func (l *Logins) pruneLocked(now time.Time) {
+	for k, p := range l.m {
+		if now.After(p.Expires) {
+			delete(l.m, k)
+		}
+	}
+}
+
+// Create stores a pending login for state. It returns false when the
+// map is at capacity after pruning, so callers can refuse the login
+// instead of growing memory without bound.
+func (l *Logins) Create(state, verifier, nonce, redirectURI string) bool {
+	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.m[state] = Pending{Verifier: verifier, Nonce: nonce, RedirectURI: redirectURI, Expires: time.Now().Add(10 * time.Minute)}
+	l.pruneLocked(now)
+	if len(l.m) >= maxPendingLogins {
+		return false
+	}
+	l.m[state] = Pending{Verifier: verifier, Nonce: nonce, RedirectURI: redirectURI, Expires: now.Add(stateTTL)}
+	return true
 }
 
 // Consume returns and removes the pending login for state.
 func (l *Logins) Consume(state string) (Pending, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.pruneLocked(time.Now())
 	p, ok := l.m[state]
 	delete(l.m, state)
 	if !ok || time.Now().After(p.Expires) {
 		return Pending{}, false
 	}
 	return p, true
+}
+
+// hashState is the value stored in the state cookie.
+func hashState(state string) string {
+	sum := sha256.Sum256([]byte(state))
+	return hex.EncodeToString(sum[:])
+}
+
+// SetStateCookie binds state to the browser for this login attempt.
+func SetStateCookie(w http.ResponseWriter, state string, secure bool) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     StateCookie,
+		Value:    hashState(state),
+		Path:     "/api/auth",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		MaxAge:   int(stateTTL.Seconds()),
+		Secure:   secure,
+	})
+}
+
+// StateCookieMatches reports whether the request carries the cookie
+// that was issued for this state value (constant-time compare).
+func StateCookieMatches(r *http.Request, state string) bool {
+	c, err := r.Cookie(StateCookie)
+	if err != nil || state == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(c.Value), []byte(hashState(state))) == 1
+}
+
+// ClearStateCookie removes the one-shot state cookie.
+func ClearStateCookie(w http.ResponseWriter, secure bool) {
+	http.SetCookie(w, &http.Cookie{
+		Name: StateCookie, Path: "/api/auth", HttpOnly: true,
+		SameSite: http.SameSiteLaxMode, MaxAge: -1, Secure: secure,
+	})
 }
 
 // LoginURL builds the provider authorization URL (code + PKCE S256).
@@ -147,6 +296,9 @@ func LoginURL(d *Discovery, clientID, redirectURI, state, nonce, challenge strin
 
 // Exchange trades an authorization code for an ID token.
 func Exchange(tokenEndpoint, clientID, secret, code, verifier, redirectURI string) (string, error) {
+	if err := checkEndpointURL(tokenEndpoint, "token endpoint"); err != nil {
+		return "", err
+	}
 	form := url.Values{}
 	form.Set("grant_type", "authorization_code")
 	form.Set("code", code)
@@ -204,14 +356,15 @@ func VerifyIDToken(jwksURI, issuer, clientID, idToken, wantNonce string) (Identi
 		return id, fmt.Errorf("unsupported token alg %q (RS256 only)", header.Alg)
 	}
 	var claims struct {
-		Iss    string  `json:"iss"`
-		Sub    string  `json:"sub"`
-		Aud    any     `json:"aud"`
-		Exp    float64 `json:"exp"`
-		Nonce  string  `json:"nonce"`
-		Email  string  `json:"email"`
-		Name   string  `json:"name"`
-		Groups any     `json:"groups"`
+		Iss           string  `json:"iss"`
+		Sub           string  `json:"sub"`
+		Aud           any     `json:"aud"`
+		Exp           float64 `json:"exp"`
+		Nonce         string  `json:"nonce"`
+		Email         string  `json:"email"`
+		EmailVerified *bool   `json:"email_verified"`
+		Name          string  `json:"name"`
+		Groups        any     `json:"groups"`
 	}
 	if err := decodePart(parts[1], &claims); err != nil {
 		return id, fmt.Errorf("bad token claims: %w", err)
@@ -230,6 +383,12 @@ func VerifyIDToken(jwksURI, issuer, clientID, idToken, wantNonce string) (Identi
 	}
 	if wantNonce != "" && claims.Nonce != wantNonce {
 		return id, fmt.Errorf("bad nonce")
+	}
+	// A provider that explicitly says the email is unverified must not
+	// establish a session. Absent (nil) is tolerated for providers that
+	// do not implement the claim.
+	if claims.EmailVerified != nil && !*claims.EmailVerified {
+		return id, fmt.Errorf("email not verified")
 	}
 	pub, err := fetchKey(jwksURI, header.Kid)
 	if err != nil {
@@ -299,6 +458,9 @@ func decodePart(part string, v any) error {
 }
 
 func fetchKey(jwksURI, kid string) (*rsa.PublicKey, error) {
+	if err := checkEndpointURL(jwksURI, "jwks_uri"); err != nil {
+		return nil, err
+	}
 	resp, err := httpClient.Get(jwksURI)
 	if err != nil {
 		return nil, fmt.Errorf("jwks fetch failed: %w", err)
@@ -363,8 +525,10 @@ func HashToken(raw string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// SetSessionCookie stores the raw token in an HttpOnly cookie.
-func SetSessionCookie(w http.ResponseWriter, raw string, exp time.Time) {
+// SetSessionCookie stores the raw token in an HttpOnly cookie. secure
+// must be true whenever the browser talks to us over TLS (directly or
+// through a configured https public URL).
+func SetSessionCookie(w http.ResponseWriter, raw string, exp time.Time, secure bool) {
 	c := &http.Cookie{
 		Name:     SessionCookie,
 		Value:    raw,
@@ -372,13 +536,17 @@ func SetSessionCookie(w http.ResponseWriter, raw string, exp time.Time) {
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
 		Expires:  exp,
+		Secure:   secure,
 	}
 	http.SetCookie(w, c)
 }
 
 // ClearSessionCookie removes the session cookie.
-func ClearSessionCookie(w http.ResponseWriter) {
-	http.SetCookie(w, &http.Cookie{Name: SessionCookie, Path: "/", HttpOnly: true, SameSite: http.SameSiteLaxMode, MaxAge: -1})
+func ClearSessionCookie(w http.ResponseWriter, secure bool) {
+	http.SetCookie(w, &http.Cookie{
+		Name: SessionCookie, Path: "/", HttpOnly: true,
+		SameSite: http.SameSiteLaxMode, MaxAge: -1, Secure: secure,
+	})
 }
 
 // TokenFromRequest reads the session token from the request cookie.

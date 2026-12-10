@@ -1,0 +1,23 @@
+# Build context for the single-binary image (audit 14). The build only needs
+# go.mod/go.sum, cmd/, internal/ and web/; anything else bloats the context or
+# can bake local state and secrets into a layer.
+.git/
+.gitignore
+.github/
+.forgejo/
+.opencode/
+.env
+.env.*
+.worktrees/
+loom-worktrees/
+data/
+*.db
+*.db-shm
+*.db-wal
+loom-data.json
+*.log
+.vscode/
+.idea/
+*.swp
+*.swo
+node_modules/

@@ -234,6 +234,25 @@ func (s *FileStore) DeleteSession(tokenHash string) error {
 	return nil
 }
 
+// DeleteUserSessions revokes every session for userID (admin demotion).
+// No matching sessions is not an error.
+func (s *FileStore) DeleteUserSessions(userID string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	kept := s.snap.Sessions[:0]
+	for _, se := range s.snap.Sessions {
+		if se.UserID != userID {
+			kept = append(kept, se)
+		}
+	}
+	changed := len(kept) != len(s.snap.Sessions)
+	s.snap.Sessions = kept
+	if !changed {
+		return nil
+	}
+	return s.persistLocked()
+}
+
 func (s *FileStore) BoardIDForColumn(columnID string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()

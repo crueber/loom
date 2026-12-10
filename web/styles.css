@@ -5,9 +5,20 @@
   --bg-soft: #edeae1;
   --card: #fffdf8;
   --ink: #2b2a26;
-  --muted: #8a867c;
+  /* A11y: muted text ≥4.5:1 on every light bg/card (worst 5.04:1 on the
+     darkest tint); --muted-strong sits on column color washes. */
+  --muted: #5f5b52;
+  --muted-strong: #4f4b43;
   --line: #e4e0d4;
+  /* A11y: form-control borders ≥3:1 against --bg and --card. */
+  --line-strong: #8a867c;
   --accent: #4c8dff;
+  /* A11y: focus/drop rings ≥3:1 on every theme surface, and danger
+     text/fills ≥4.5:1 (fill also ≥3:1 against its surface). */
+  --focus: #2f6fd0;
+  --danger: #b3261e;
+  --danger-fill: #b3261e;
+  --danger-fg: #fff;
   --shadow: 0 1px 2px rgba(60, 55, 40, 0.05), 0 4px 14px rgba(60, 55, 40, 0.05);
 }
 body[data-bg="honey"] { --bg: #f7ead7; --bg-soft: #f0dfc4; --card: #fffaf0; --line: #e6d5b8; }
@@ -16,10 +27,24 @@ body[data-bg="sky"] { --bg: #e7eef7; --bg-soft: #d9e4f3; --card: #fafcff; --line
 body[data-bg="rose"] { --bg: #f7e9ea; --bg-soft: #f0d9dc; --card: #fffafa; --line: #e7c9cd; }
 body[data-bg="slate"] {
   --bg: #23262b; --bg-soft: #1b1e22; --card: #2d3138;
-  --ink: #ece7db; --muted: #9a958a; --line: #3d434c;
+  --ink: #ece7db; --muted: #a8a294; --muted-strong: #c9c3b5; --line: #3d434c;
+  --line-strong: #767d88; --focus: #8ab4ff;
+  --danger: #ff9c91; --danger-fill: #ff9c91; --danger-fg: #23262b;
   --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 4px 14px rgba(0, 0, 0, 0.25);
   color-scheme: dark;
 }
+/* A11y: one visible keyboard focus ring everywhere, never removed. */
+a:focus-visible, button:focus-visible, input:focus-visible,
+select:focus-visible, textarea:focus-visible,
+[tabindex]:focus-visible, [contenteditable="true"]:focus-visible,
+[data-colhead]:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+/* Cards live in a scrolling lane; keep the ring inside the card edge. */
+.card:focus-visible { outline-offset: 0; }
+/* Hover-only affordances must still show when reached by keyboard. */
+.rmblock:focus-visible, .editblock:focus-visible { opacity: 1; }
 * { box-sizing: border-box; }
 html, body { height: 100%; }
 body {
@@ -92,7 +117,7 @@ body {
   display: block; width: 100%; margin-top: 4px;
   font: inherit; text-transform: none; letter-spacing: normal;
   color: var(--ink); background: var(--bg);
-  border: 1px solid var(--line); border-radius: 6px; padding: 5px 7px;
+  border: 1px solid var(--line-strong); border-radius: 6px; padding: 5px 7px;
 }
 .um-item {
   display: block; width: 100%; text-align: left;
@@ -102,7 +127,7 @@ body {
 }
 .um-item:hover:not(:disabled) { background: color-mix(in srgb, var(--ink) 6%, transparent) !important; }
 .um-item:disabled { opacity: 0.45; cursor: default; }
-.um-item.um-danger { color: #c0392b !important; }
+.um-item.um-danger { color: var(--danger) !important; }
 .usermenu-pop .swatches { padding: 2px 8px 4px; }
 .usermenu-pop .hint { font-size: 12px; color: var(--muted); padding: 0 8px 4px; }
 .brand { font-weight: 700; font-size: 20px; letter-spacing: -0.5px; }
@@ -167,7 +192,7 @@ body {
 .creatorform input, .composer input {
   flex: 1; font: inherit; color: var(--ink);
   background: var(--card); border: 1px solid var(--accent);
-  border-radius: 10px; padding: 8px 12px; outline: none;
+  border-radius: 10px; padding: 8px 12px;
 }
 .creatorform button, .composer button {
   border: 1px solid var(--line); background: var(--card); color: var(--ink);
@@ -207,10 +232,19 @@ body {
    Board rename lives on the tabs (double-click). */
 .swatches { display: flex; gap: 4px; align-items: center; }
 .swatches button {
+  position: relative;
   border: 2px solid transparent; background: transparent; cursor: pointer;
   border-radius: 50%; padding: 1px; line-height: 0;
 }
-.swatches button.on { border-color: var(--accent); }
+/* A11y (1.4.1): selection is not color alone — the active swatch also
+   carries a high-contrast check mark. */
+.swatches button.on { border-color: var(--ink); }
+.swatches button.on::after {
+  content: "✓"; position: absolute; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 10px; font-weight: 700; line-height: 1; color: #fff;
+  text-shadow: 0 0 2px #000, 0 1px 1px #000; pointer-events: none;
+}
 .swatches .sw { display: inline-block; width: 14px; height: 14px; border-radius: 50%; border: 1px solid rgba(0,0,0,0.15); }
 .sw-paper { background: #f4f2ec; }
 .sw-honey { background: #e8b96a; }
@@ -239,9 +273,9 @@ button.primary {
   /* Round 4 item 4: side insets here (not on #board) keep content padded
      while the scrollbar spans the whole window width. */
   padding: 0 20px 12px;
-  /* Round 3 item 6: horizontal pans are handled via pointer events;
-     keep native vertical gestures off the strip so touch drags pan. */
-  touch-action: pan-y;
+  /* Ticket 12.5: no touch-action trap on the strip — touch devices get
+     native horizontal swipe between columns. Drag handles keep their
+     own touch-action: none so resizing/block drags still work. */
 }
 .cols.focus { justify-content: flex-start; }
 /* Round 3 item 6: grabbing cursor while canvas-panning. */
@@ -266,16 +300,21 @@ button.primary {
 .column > h2 .coltitle {
   transition: opacity 0.15s ease-out;
 }
-/* OSS-158 kill-switches: per-user OFF plus OS reduced-motion. */
-body[data-animations="off"] .column,
-body[data-animations="off"] .column .cards,
-body[data-animations="off"] .column > h2 .coltitle {
+/* OSS-158 kill-switches: per-user OFF plus OS reduced-motion. Cover every
+   transition (body theme fade, cardbar slide, column glide), not a list. */
+body[data-animations="off"],
+body[data-animations="off"] *,
+body[data-animations="off"] *::before,
+body[data-animations="off"] *::after {
   transition: none !important;
+  animation: none !important;
 }
 @media (prefers-reduced-motion: reduce) {
-  .column, .column .cards,
-  .column > h2 .coltitle {
-    transition: none !important;
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
 }
 .column.reading { width: min(680px, 92vw); flex: 0 1 680px; margin: 0 auto; }
@@ -285,7 +324,7 @@ body[data-animations="off"] .column > h2 .coltitle {
 .column > h2 {
   flex: 0 0 auto;
   font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em;
-  color: var(--muted); margin: 0 0 10px;
+  color: var(--muted-strong); margin: 0 0 10px;
   display: flex; align-items: center; gap: 8px;
   min-height: 28px;
   background: color-mix(in srgb, var(--colc, transparent) 22%, transparent);
@@ -299,11 +338,17 @@ body[data-animations="off"] .column > h2 .coltitle {
    header click toggles collapse. Hidden on collapsed rails to keep
    rails clean. */
 .colmenu-btn {
+  display: inline-flex; align-items: center; justify-content: center;
+  min-width: 24px; min-height: 24px; padding: 3px 5px;
   border: 1px solid transparent; background: transparent; color: var(--muted);
-  border-radius: 6px; cursor: pointer; font-size: 13px; padding: 1px 2px; line-height: 1;
+  border-radius: 6px; cursor: pointer; font-size: 13px; line-height: 1;
   flex: 0 0 auto;
 }
 .colmenu-btn:hover { color: var(--ink); border-color: var(--line); }
+.colmenu-btn[aria-expanded="true"] {
+  color: var(--ink); border-color: var(--focus);
+  background: color-mix(in srgb, var(--focus) 12%, transparent);
+}
 .column.collapsed .colmenu-btn { display: none; }
 /* OSS-129: header dropdown — color swatches first, Rename, separator,
    Delete. Swatch grid + custom row reuse the round-3 item-4 styles. */
@@ -319,8 +364,8 @@ body[data-animations="off"] .column > h2 .coltitle {
   border-radius: 8px; cursor: pointer; font-size: 13px; padding: 6px 8px; margin-top: 4px;
 }
 .colmenu-action:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); }
-.colmenu-del { color: #c0392b; }
-.colmenu-del:hover { border-color: #c0392b; background: transparent; }
+.colmenu-del { color: var(--danger); }
+.colmenu-del:hover { border-color: var(--danger); background: transparent; }
 .colmenu-sep { border-top: 1px solid var(--line); margin: 6px 2px 2px; }
 /* Round 3 item 4: presets + custom color popover (now the top of the
    OSS-129 column menu). */
@@ -332,10 +377,17 @@ body[data-animations="off"] .column > h2 .coltitle {
 }
 .colpop-grid { display: grid; grid-template-columns: repeat(6, 1fr); gap: 6px; }
 .colpop-grid button {
+  position: relative;
   width: 22px; height: 22px; border-radius: 50%;
   border: 2px solid transparent; cursor: pointer; padding: 0;
 }
-.colpop-grid button.on { border-color: var(--accent); }
+.colpop-grid button.on { border-color: var(--ink); }
+.colpop-grid button.on::after {
+  content: "✓"; position: absolute; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 12px; font-weight: 700; line-height: 1; color: #fff;
+  text-shadow: 0 0 2px #000, 0 1px 1px #000; pointer-events: none;
+}
 .colpop-custom {
   display: flex; align-items: center; gap: 8px; margin-top: 8px;
   font-size: 12.5px; color: var(--muted);
@@ -381,7 +433,7 @@ body[data-animations="off"] .column > h2 .coltitle {
   flex: 1 1 auto;
   background: transparent;
   border-bottom: none;
-  color: var(--muted);
+  color: var(--muted-strong);
   padding: 10px 4px;
   margin: 0;
 }
@@ -418,7 +470,8 @@ body[data-animations="off"] .column > h2 .coltitle {
   background: var(--card);
   border: 1px solid var(--line);
   border-radius: 14px;
-  padding: 16px 18px;
+  /* Left gutter holds the 24px block drag handle inside the card. */
+  padding: 16px 18px 16px 26px;
   box-shadow: var(--shadow);
   position: relative;
 }
@@ -450,26 +503,35 @@ body[data-animations="off"] .column > h2 .coltitle {
 .todo-text { flex: 1 1 auto; min-width: 0; white-space: pre-wrap; word-wrap: break-word; cursor: text; border-radius: 6px; }
 .todo.done .todo-text { text-decoration: line-through; color: var(--muted); }
 .todo-empty { color: var(--muted); }
-.todo-text[contenteditable="true"] { outline: 2px solid var(--accent); outline-offset: 2px; background: var(--card); cursor: text; }
+.todo-text[contenteditable="true"] { outline: 2px solid var(--focus); outline-offset: 2px; background: var(--card); cursor: text; }
 .todo-list .rmblock { top: 4px; }
 .todo:hover .rmblock, .todo:focus-within .rmblock { opacity: 1; }
 /* Item 7 + OSS-184: remove affordance on image/link/text blocks. */
 .block-link, .block-img, .block-note { position: relative; }
 .rmblock, .editblock {
   position: absolute; top: 2px; right: 2px;
-  width: 22px; height: 22px; line-height: 1;
+  /* A11y 2.5.8: ≥24x24 target; grows further on coarse pointers. */
+  width: 24px; height: 24px; line-height: 1;
   border: 1px solid var(--line); background: var(--card); color: var(--muted);
   border-radius: 50%; cursor: pointer; font-size: 14px; padding: 0;
   opacity: 0;
 }
-.editblock { right: 28px; }
+.editblock { right: 30px; }
 .editblock svg { vertical-align: -2px; }
+/* Touch devices have no hover: keep the block actions visible and larger. */
+@media (pointer: coarse) {
+  .rmblock, .editblock {
+    width: 30px; height: 30px; opacity: 1; font-size: 16px;
+  }
+  .editblock { right: 36px; }
+  .todo-list .rmblock { top: 2px; }
+}
 .block-link:hover .rmblock, .block-img:hover .rmblock, .block-note:hover .rmblock,
 .block-link:focus-within .rmblock, .block-img:focus-within .rmblock, .block-note:focus-within .rmblock,
 .block-link:hover .editblock, .block-link:focus-within .editblock { opacity: 1; }
-.rmblock:hover { color: #c0392b; border-color: #c0392b; }
+.rmblock:hover { color: var(--danger); border-color: var(--danger); }
 .editblock:hover { color: var(--accent); border-color: var(--accent); }
-.linktitle[contenteditable="true"] { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; cursor: text; }
+.linktitle[contenteditable="true"] { outline: 2px solid var(--focus); outline-offset: 2px; border-radius: 6px; cursor: text; }
 .md-h1 { display: block; font-size: 19px; font-weight: 700; margin: 2px 0 8px; letter-spacing: -0.2px; }
 .md-h2 { display: block; font-size: 16.5px; font-weight: 600; margin: 2px 0 8px; }
 .md-h3 { display: block; font-size: 14.5px; font-weight: 600; margin: 2px 0 8px; color: var(--muted, #666); text-transform: uppercase; letter-spacing: 0.3px; }
@@ -477,36 +539,40 @@ body[data-animations="off"] .column > h2 .coltitle {
 .md-list li { margin: 2px 0; }
 .md-hr { border: none; border-top: 1px solid var(--line); margin: 8px 0; }
 .card .note[contenteditable="true"], .coltitle[contenteditable="true"], #boards [data-board][contenteditable="true"] {
-  outline: 2px solid var(--accent); outline-offset: 2px; background: var(--card); cursor: text;
+  outline: 2px solid var(--focus); outline-offset: 2px; background: var(--card); cursor: text;
 }
 .card .note.editing { min-height: 1.4em; }
-/* Round 5 item 2: block drag handles + drop hints. OSS-161: slim handle
-   parked in the card's left padding (negative offset, like the 8px column
-   resize handle) — never inside the block box, so blocks keep symmetric
-   full-width layout with zero left gutter and no overlap of favicons,
-   note text, or todo checkboxes. Hover-only, sole block-drag zone.
-   OSS-166: the handle parks OUTSIDE the block box, so .block:hover can
-   never cover the cursor over the handle itself (hit test falls through
-   to the card and every handle grab lifts the whole card). Reveal on
-   .card:hover instead — the cursor over the handle is always over the
-   card — so the handle is hit-testable exactly where it is visible.
-   Insertion lines mark before/after; the hovered card gets a dashed outline. */
+/* Round 5 item 2: block drag handles + drop hints. The handle is the sole
+   block-drag zone and lives in the card's left gutter, which .card pads
+   for exactly this purpose. It must stay wholly inside the card: the lane
+   clips overflow, and a handle outside the card would neither see
+   .card:hover nor extend the card's grab area. 24x24, always
+   pointer-active, dimmed until hover so it is discoverable on touch and
+   still easy to grab on desktop. Insertion lines mark before/after; the
+   hovered card gets a dashed outline. */
 .card .block { position: relative; }
 .bhandle {
-  position: absolute; left: -14px; top: 2px; z-index: 3;
-  width: 10px; height: 22px; line-height: 22px; text-align: center;
-  font-size: 10px; color: var(--muted); cursor: grab;
+  /* 24x24 target wholly inside the card gutter: flush-left would clip on
+     the lane's overflow, and a target outside the card never sees :hover. */
+  position: absolute; left: -25px; top: 1px; z-index: 3;
+  width: 24px; height: 24px; line-height: 24px; text-align: center;
+  font-size: 12px; color: var(--muted); cursor: grab;
   background: transparent;
   border: 1px solid transparent; border-radius: 4px;
-  opacity: 0; pointer-events: none; touch-action: none;
+  opacity: .45; pointer-events: auto; touch-action: none;
   user-select: none; -webkit-user-select: none;
 }
-.card:hover .bhandle, .block:focus-within > .bhandle { opacity: .8; pointer-events: auto; }
+.card:hover .bhandle, .block:focus-within > .bhandle { opacity: 1; }
 .bhandle:hover { color: var(--ink); border-color: var(--line); background: color-mix(in srgb, var(--accent) 35%, transparent); opacity: 1; }
+.bhandle:focus-visible { opacity: 1; outline: 2px solid var(--focus); outline-offset: 1px; }
 .bhandle:active { cursor: grabbing; }
+/* Touch has no hover: show the handle without waiting for it. */
+@media (pointer: coarse) {
+  .bhandle { opacity: .8; font-size: 13px; }
+}
 .block.drop-bbefore { box-shadow: 0 -3px 0 var(--accent); }
 .block.drop-bafter { box-shadow: 0 3px 0 var(--accent); }
-.card.drop-bhint { outline: 2px dashed color-mix(in srgb, var(--accent) 60%, transparent); outline-offset: 2px; }
+.card.drop-bhint { outline: 2px dashed var(--focus); outline-offset: 2px; }
 .card img.photo { width: 100%; border-radius: 10px; display: block; background: var(--line); }
 .card code { background: color-mix(in srgb, var(--ink) 8%, transparent); border-radius: 5px; padding: 0 5px; font-size: 13px; }
 /* Item 2: floating overlay toolbar — absolute, never shifts layout. */
@@ -534,7 +600,7 @@ body[data-animations="off"] .column > h2 .coltitle {
 .card .cardbar button:hover { background: var(--bg-soft); color: var(--ink); }
 /* Item 6: delete X pinned far right with red hover state. */
 .card .cardbar button.del { margin-left: 6px; }
-.card .cardbar button.del:hover { color: #fff; background: #c0392b; }
+.card .cardbar button.del:hover { color: var(--danger-fg); background: var(--danger-fill); }
 .composer { display: flex; gap: 6px; margin-top: 10px; }
 .composer input { font-size: 13.5px; padding: 6px 10px; }
 .composer button { padding: 6px 10px; font-size: 13px; }
@@ -572,7 +638,7 @@ body[data-animations="off"] .column > h2 .coltitle {
 }
 .inline-col-form input {
   flex: 1; min-width: 0; font: inherit; color: var(--ink);
-  background: transparent; border: none; outline: none;
+  background: transparent; border: none;
 }
 .inline-col-form button {
   border: 1px solid var(--line); background: var(--bg-soft); color: var(--ink);
@@ -582,8 +648,8 @@ body[data-animations="off"] .column > h2 .coltitle {
 /* Item 13: visible drop zones — lane highlight, card insertion line,
    and between-column insertion bars. */
 .cards.drop-hint {
-  outline: 2px dashed var(--accent); outline-offset: 4px; border-radius: 12px;
-  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  outline: 2px dashed var(--focus); outline-offset: 4px; border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
   min-height: 48px;
 }
 .card.drop-before {
@@ -645,11 +711,17 @@ body[data-animations="off"] .column > h2 .coltitle {
   body[data-rightopen="1"] .boardctl { margin-left: 0; flex-wrap: wrap; }
   body[data-rightopen="1"] #topbar .actions { flex-wrap: wrap; }
 }
+/* Ticket 13.3: the old guard excluded every data-bg value, so it never
+   matched once render() stamped body[data-bg]. "Paper" is the default
+   (auto) theme, so under a dark OS it follows the system; explicit
+   honey/sage/sky/rose stay light and slate is already dark. */
 @media (prefers-color-scheme: dark) {
-  body:not([data-bg="paper"]):not([data-bg="honey"]):not([data-bg="sage"]):not([data-bg="sky"]):not([data-bg="rose"]):not([data-bg="slate"]) {
+  body:not([data-bg]), body[data-bg="paper"] {
     --bg: #23262b; --bg-soft: #1b1e22; --card: #2d3138;
-    --ink: #ece7db; --muted: #9a958a; --line: #3d434c;
-    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
+    --ink: #ece7db; --muted: #a8a294; --muted-strong: #c9c3b5; --line: #3d434c;
+    --line-strong: #767d88; --focus: #8ab4ff;
+    --danger: #ff9c91; --danger-fill: #ff9c91; --danger-fg: #23262b;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.3), 0 4px 14px rgba(0, 0, 0, 0.25);
     color-scheme: dark;
   }
 }
@@ -679,15 +751,44 @@ body:has(.dlg-ov) { overflow: hidden; }
 .dlg h4 { margin: 12px 0 4px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); }
 .dlg hr { border: none; border-top: 1px solid var(--line); margin: 12px 0 4px; }
 .dlg label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 2px; }
-.dlg input[type=text], .dlg input[type=password], .dlg select { width: 100%; padding: 6px 8px; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; }
+.dlg input[type=text], .dlg input[type=password], .dlg select { width: 100%; padding: 6px 8px; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line-strong); border-radius: 6px; }
 .dlg .chk { display: flex; gap: 8px; align-items: center; margin: 8px 0 0; font-size: 13px; color: var(--ink); }
 .dlg .dlg-foot { display: flex; gap: 8px; justify-content: flex-end; margin-top: 14px; }
 /* OSS-108: confirm modal — body text, input, danger action. */
 .dlg .dlg-body p { margin: 0 0 8px; font-size: 14px; }
 .dlg input[type=text][data-confirm-input] { margin-top: 4px; }
-.dlg .btn-danger { background: #b3261e; border-color: #b3261e; color: #fff; }
-.dlg .err { color: #b3261e; font-size: 13px; margin-top: 8px; }
+.dlg .btn-danger { background: var(--danger-fill); border-color: var(--danger-fill); color: var(--danger-fg); }
+.dlg .err { color: var(--danger); font-size: 13px; margin-top: 8px; }
 .dlg .hint { font-size: 12px; color: var(--muted); margin-top: 8px; }
 .share-row { display: flex; gap: 8px; align-items: center; margin: 6px 0; font-size: 13px; }
 .share-row span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .share-row select { width: auto; }
+
+/* Undo toast (dialogs.js): bottom-center status line with one action.
+   Hidden via visibility so the action button is never tab-reachable while
+   the toast is off; .on reveals it. Background is the ink/bg inverted pair
+   so it reads on every theme. */
+.toast {
+  position: fixed; left: 50%; bottom: 24px; z-index: 90;
+  display: flex; align-items: center; gap: 10px;
+  max-width: min(92vw, 460px);
+  padding: 10px 14px; border-radius: 10px;
+  background: var(--ink); color: var(--bg);
+  box-shadow: var(--shadow); font-size: 13.5px; line-height: 1.4;
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transform: translateX(-50%) translateY(6px);
+  transition: opacity .15s ease, transform .15s ease, visibility .15s;
+}
+.toast.on { opacity: 1; visibility: visible; pointer-events: auto; transform: translateX(-50%); }
+.toast button {
+  flex: 0 0 auto; min-width: 24px; min-height: 24px; padding: 3px 9px;
+  border: 1px solid currentColor; background: transparent; color: inherit;
+  border-radius: 7px; font: inherit; font-weight: 600; cursor: pointer;
+}
+.toast button:hover { background: color-mix(in srgb, var(--bg) 16%, transparent); }
+/* Inverted surface: var(--focus) has low contrast on the ink toast, so the
+   ring uses the toast foreground (≈12.8:1 both themes). */
+.toast button:focus-visible { outline: 2px solid var(--bg); outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  .toast { transform: translateX(-50%); }
+}

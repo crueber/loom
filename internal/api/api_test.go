@@ -36,6 +36,8 @@ func do(t *testing.T, mux *http.ServeMux, method, path string, body any) *httpte
 		r = bytes.NewReader(b)
 	}
 	req := httptest.NewRequest(method, path, r)
+	// Tests exercise the loopback first-time-setup path.
+	req.RemoteAddr = "127.0.0.1:1234"
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	return rec

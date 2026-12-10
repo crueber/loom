@@ -1,11 +1,31 @@
 package model
 
 import (
+	"errors"
 	"fmt"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 )
+
+// Import limits. A v1 export is untrusted input: reject oversized
+// payloads before building the in-memory tree instead of allocating
+// them (the API maps this error to 400).
+const (
+	maxImportLists       = 200
+	maxImportEntriesList = 5000 // bookmarks+notes+items per list, pre-dedupe
+	maxImportCards       = 20000
+	maxImportTitleLen    = 500
+	maxImportURLLen      = 2048
+	maxImportNoteLen     = 100_000
+	maxImportColorLen    = 32
+)
+
+// ErrInvalidImport marks a v1 payload that is malformed, has an
+// unsupported version, or exceeds the import limits. Callers can map it
+// to 400 (the API already does).
+var ErrInvalidImport = errors.New("invalid v1 export")
 
 // V1 export format (from the reference implementation in
 // ~/dev/github.com/crueber/loom, internal/models ExportData).
@@ -82,13 +102,26 @@ func normalizeLinkURL(raw string) string {
 func ImportV1(data []byte) (BoardTree, error) {
 	var v1 v1Export
 	if err := jsonUnmarshal(data, &v1); err != nil {
-		return BoardTree{}, fmt.Errorf("invalid v1 export: %w", err)
+		return BoardTree{}, fmt.Errorf("%w: malformed JSON", ErrInvalidImport)
+	}
+	if v1.Version != 1 {
+		return BoardTree{}, fmt.Errorf("%w: version %d (want 1)", ErrInvalidImport, v1.Version)
+	}
+	if len(v1.Lists) == 0 {
+		return BoardTree{}, fmt.Errorf("%w: no lists", ErrInvalidImport)
+	}
+	if len(v1.Lists) > maxImportLists {
+		return BoardTree{}, fmt.Errorf("%w: too many lists (%d > %d)", ErrInvalidImport, len(v1.Lists), maxImportLists)
+	}
+	if err := validateV1(&v1); err != nil {
+		return BoardTree{}, fmt.Errorf("%w: %v", ErrInvalidImport, err)
 	}
 	t := time.Now().UTC()
 	tree := BoardTree{
 		Board: Board{ID: NewID(), Title: "Imported from Loom v1", CreatedAt: t, UpdatedAt: t},
 		Cards: map[string][]Card{},
 	}
+	totalCards := 0
 	for _, l := range v1.Lists {
 		col := Column{
 			ID: NewID(), BoardID: tree.Board.ID,
@@ -125,18 +158,67 @@ func ImportV1(data []byte) (BoardTree, error) {
 				add(it.Position, NewLinkBlock(strVal(it.URL), strVal(it.Title)))
 			}
 		}
-		// Stable order by position.
-		for i := 0; i < len(cards); i++ {
-			for j := i + 1; j < len(cards); j++ {
-				if cards[j].Position < cards[i].Position {
-					cards[i], cards[j] = cards[j], cards[i]
-				}
-			}
+		totalCards += len(cards)
+		if totalCards > maxImportCards {
+			return BoardTree{}, fmt.Errorf("%w: too many cards (> %d)", ErrInvalidImport, maxImportCards)
 		}
+		// Stable order by position (ties keep discovery order).
+		sort.SliceStable(cards, func(i, j int) bool { return cards[i].Position < cards[j].Position })
 		for i := range cards {
 			cards[i].Position = i
 		}
 		tree.Cards[col.ID] = cards
 	}
+	if totalCards == 0 {
+		return BoardTree{}, fmt.Errorf("%w: no cards", ErrInvalidImport)
+	}
 	return tree, nil
+}
+
+// validateV1 rejects oversized fields and per-list entry counts before
+// any tree is built.
+func validateV1(v1 *v1Export) error {
+	for i, l := range v1.Lists {
+		if err := checkImportLen(l.Title, maxImportTitleLen); err != nil {
+			return fmt.Errorf("list %d title: %v", i, err)
+		}
+		if err := checkImportLen(l.Color, maxImportColorLen); err != nil {
+			return fmt.Errorf("list %d color: %v", i, err)
+		}
+		if n := len(l.Bookmarks) + len(l.Notes) + len(l.Items); n > maxImportEntriesList {
+			return fmt.Errorf("list %d: too many entries (%d > %d)", i, n, maxImportEntriesList)
+		}
+		for _, bm := range l.Bookmarks {
+			if err := checkImportLen(bm.Title, maxImportTitleLen); err != nil {
+				return fmt.Errorf("list %d bookmark title: %v", i, err)
+			}
+			if err := checkImportLen(bm.URL, maxImportURLLen); err != nil {
+				return fmt.Errorf("list %d bookmark url: %v", i, err)
+			}
+		}
+		for _, n := range l.Notes {
+			if err := checkImportLen(n.Content, maxImportNoteLen); err != nil {
+				return fmt.Errorf("list %d note: %v", i, err)
+			}
+		}
+		for _, it := range l.Items {
+			if err := checkImportLen(strVal(it.Title), maxImportTitleLen); err != nil {
+				return fmt.Errorf("list %d item title: %v", i, err)
+			}
+			if err := checkImportLen(strVal(it.URL), maxImportURLLen); err != nil {
+				return fmt.Errorf("list %d item url: %v", i, err)
+			}
+			if err := checkImportLen(strVal(it.Content), maxImportNoteLen); err != nil {
+				return fmt.Errorf("list %d item content: %v", i, err)
+			}
+		}
+	}
+	return nil
+}
+
+func checkImportLen(value string, max int) error {
+	if len(value) > max {
+		return fmt.Errorf("too long (%d > %d bytes)", len(value), max)
+	}
+	return nil
 }

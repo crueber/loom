@@ -1,5 +1,7 @@
 // Server-cached link icons (OSS-82 child scope).
 // GET /icons/{host}.ico serves DuckDuckGo ip3 icons cached 7 days.
+// Auth-gated when auth is enabled, rate-limited with a bounded negative
+// cache, and raster-only (SVG from upstream is never stored or served).
 package api
 
 import (
@@ -8,6 +10,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/crueber/loom/internal/store"
@@ -20,10 +23,33 @@ type IconBackend interface {
 	SaveIcon(host, contentType string, blob []byte) (store.IconRecord, error)
 }
 
+// iconRasterTypes is the allowlist for upstream icon bytes. SVG (and
+// any other type) is rejected: fetched bytes are served from our own
+// origin, where an SVG could carry script.
+var iconRasterTypes = map[string]bool{
+	"image/png":                true,
+	"image/x-icon":             true,
+	"image/vnd.microsoft.icon": true,
+	"image/jpeg":               true,
+	"image/gif":                true,
+	"image/webp":               true,
+}
+
+// canonicalIconType lowercases and strips parameters, reporting whether
+// the media type is an allowed raster icon type.
+func canonicalIconType(ct string) (string, bool) {
+	media, _, _ := strings.Cut(strings.ToLower(ct), ";")
+	media = strings.TrimSpace(media)
+	if !iconRasterTypes[media] {
+		return "", false
+	}
+	return media, true
+}
+
 // FetchIcon fetches raw icon bytes for host from the upstream provider.
 // Injectable so tests never hit the network. Default builds only the
 // DuckDuckGo ip3 URL from the validated host — never the user's raw
-// link URL (SSRF guard).
+// link URL (SSRF guard) — and accepts raster image types only.
 var FetchIcon = func(host string) (string, []byte, error) {
 	client := &http.Client{Timeout: 5 * time.Second}
 	url := "https://icons.duckduckgo.com/ip3/" + host + ".ico"
@@ -35,9 +61,9 @@ var FetchIcon = func(host string) (string, []byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return "", nil, fmt.Errorf("upstream %d", resp.StatusCode)
 	}
-	ctype := resp.Header.Get("Content-Type")
-	if !strings.HasPrefix(ctype, "image/") {
-		return "", nil, fmt.Errorf("upstream content-type %q", ctype)
+	ctype, ok := canonicalIconType(resp.Header.Get("Content-Type"))
+	if !ok {
+		return "", nil, fmt.Errorf("upstream content type rejected")
 	}
 	blob, err := io.ReadAll(io.LimitReader(resp.Body, store.IconMaxBytes+1))
 	if err != nil {
@@ -47,6 +73,79 @@ var FetchIcon = func(host string) (string, []byte, error) {
 		return "", nil, fmt.Errorf("icon too large")
 	}
 	return ctype, blob, nil
+}
+
+// iconNegativeTTL is how long an upstream failure suppresses refetches
+// for the same host, so a broken/hostile icon URL cannot be used to
+// hammer upstream or tie up server sockets.
+const iconNegativeTTL = 5 * time.Minute
+
+// iconNegativeMax bounds the failure cache.
+const iconNegativeMax = 4096
+
+// iconFetchLimiter bounds outbound upstream fetches globally; over the
+// limit the handler serves stale bytes or a generated tile instead.
+var iconFetchLimiter = newRateLimiter(5, 60)
+
+// iconFailureCache remembers recently failed hosts with a short TTL.
+type iconFailureCache struct {
+	mu  sync.Mutex
+	m   map[string]time.Time
+	now func() time.Time
+}
+
+func newIconFailureCache() *iconFailureCache {
+	return &iconFailureCache{m: map[string]time.Time{}, now: time.Now}
+}
+
+func (c *iconFailureCache) failed(host string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	until, ok := c.m[host]
+	if !ok {
+		return false
+	}
+	if !now.Before(until) {
+		delete(c.m, host)
+		return false
+	}
+	return true
+}
+
+func (c *iconFailureCache) mark(host string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	now := c.now()
+	if len(c.m) >= iconNegativeMax {
+		for k, until := range c.m {
+			if !now.Before(until) {
+				delete(c.m, k)
+			}
+		}
+		if len(c.m) >= iconNegativeMax {
+			for k := range c.m {
+				delete(c.m, k)
+				break
+			}
+		}
+	}
+	c.m[host] = now.Add(iconNegativeTTL)
+}
+
+func (c *iconFailureCache) reset() {
+	c.mu.Lock()
+	c.m = map[string]time.Time{}
+	c.mu.Unlock()
+}
+
+var iconFailures = newIconFailureCache()
+
+// resetIconFetchState clears the package-level failure cache and fetch
+// limiter (tests).
+func resetIconFetchState() {
+	iconFailures.reset()
+	iconFetchLimiter = newRateLimiter(5, 60)
 }
 
 var validHostRe = regexp.MustCompile(`^[a-z0-9.-]+$`)
@@ -106,6 +205,12 @@ func (h *Handler) serveIcon(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
+	// The endpoint makes outbound fetches, so it is session-gated when
+	// auth is enabled (same rule as linkmeta).
+	if s := h.authSettings(); s.Enabled && h.CurrentUser(r) == nil {
+		writeErr(w, http.StatusUnauthorized, "login required")
+		return
+	}
 	backend, ok := h.Store.(IconBackend)
 	if !ok {
 		writeErr(w, http.StatusNotImplemented, "icon cache unavailable")
@@ -124,16 +229,24 @@ func (h *Handler) serveIcon(w http.ResponseWriter, r *http.Request) {
 	}
 	maxAge := int(store.IconTTL.Seconds())
 	cached, cerr := backend.GetIcon(host)
-	if cerr == nil && time.Since(cached.FetchedAt) < store.IconTTL {
+	// Legacy rows may hold non-raster (e.g. SVG) content types written
+	// before the allowlist existed: never serve those back.
+	cachedOK := false
+	if cerr == nil && len(cached.Blob) > 0 {
+		if canonical, ok := canonicalIconType(cached.ContentType); ok {
+			cached.ContentType = canonical
+			cachedOK = true
+		}
+	}
+	if cachedOK && time.Since(cached.FetchedAt) < store.IconTTL {
 		writeIcon(w, cached.ContentType, cached.Blob, maxAge)
 		return
 	}
-	ctype, blob, ferr := FetchIcon(host)
-	if ferr != nil {
+	fallback := func() {
 		// Upstream failure: serve stale if present, else a generated
 		// letter tile (200, never a 404 — the frontend letter fallback
 		// stays as backup).
-		if cerr == nil && len(cached.Blob) > 0 {
+		if cachedOK {
 			writeIcon(w, cached.ContentType, cached.Blob, maxAge)
 			return
 		}
@@ -143,6 +256,24 @@ func (h *Handler) serveIcon(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(tile)
+	}
+	// A recent upstream failure or an exhausted fetch budget short-
+	// circuits the network; the client still gets a usable icon.
+	if iconFailures.failed(host) || !iconFetchLimiter.allow("icons") {
+		fallback()
+		return
+	}
+	ctype, blob, ferr := FetchIcon(host)
+	if ferr == nil {
+		canonical, ok := canonicalIconType(ctype)
+		if !ok {
+			ferr = fmt.Errorf("icon content type rejected")
+		}
+		ctype = canonical
+	}
+	if ferr != nil {
+		iconFailures.mark(host)
+		fallback()
 		return
 	}
 	rec, serr := backend.SaveIcon(host, ctype, blob)

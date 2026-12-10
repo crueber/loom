@@ -45,27 +45,21 @@ func (s *SQLiteStore) UpdateAuthSettings(a model.AuthSettings) (model.AuthSettin
 }
 
 func (s *SQLiteStore) UpsertUserBySubject(issuer, subject, email, name string) (model.User, error) {
-	var id string
-	err := s.db.QueryRow(`SELECT id FROM users WHERE issuer=? AND subject=?`, issuer, subject).Scan(&id)
-	if err == sql.ErrNoRows {
-		u := model.NewUser(issuer, subject, email, name)
-		_, err := s.db.Exec(`INSERT INTO users(id,issuer,subject,email,name,avatar_seed,is_admin,created_at) VALUES(?,?,?,?,?,?,?,?)`,
-			u.ID, u.Issuer, u.Subject, u.Email, u.Name, u.AvatarSeed, 0, ts(u.CreatedAt))
-		return u, err
-	}
+	// One statement, so concurrent first sign-ins for the same identity
+	// can never race check-then-insert into a duplicate row or a lost
+	// update. Empty email/name keep the stored value; the avatar seed is
+	// only filled in (once) when absent (OSS-173).
+	u := model.NewUser(issuer, subject, email, name)
+	_, err := s.db.Exec(`INSERT INTO users(id,issuer,subject,email,name,avatar_seed,is_admin,created_at) VALUES(?,?,?,?,?,?,0,?)
+		ON CONFLICT(issuer,subject) DO UPDATE SET
+			email=CASE WHEN excluded.email='' THEN users.email ELSE excluded.email END,
+			name=CASE WHEN excluded.name='' THEN users.name ELSE excluded.name END,
+			avatar_seed=CASE WHEN COALESCE(users.avatar_seed,'')='' THEN excluded.avatar_seed ELSE users.avatar_seed END`,
+		u.ID, u.Issuer, u.Subject, u.Email, u.Name, u.AvatarSeed, ts(u.CreatedAt))
 	if err != nil {
 		return model.User{}, err
 	}
-	if _, err := s.db.Exec(`UPDATE users SET email=CASE WHEN ?='' THEN email ELSE ? END, name=CASE WHEN ?='' THEN name ELSE ? END WHERE id=?`,
-		email, email, name, name, id); err != nil {
-		return model.User{}, err
-	}
-	// OSS-173: one-time backfill for pre-avatar rows. Exactly-once:
-	// only rows with an empty seed get one; later visits keep it.
-	if _, err := s.db.Exec(`UPDATE users SET avatar_seed=? WHERE id=? AND COALESCE(avatar_seed,'')=''`, model.NewID(), id); err != nil {
-		return model.User{}, err
-	}
-	return scanUser(s.db.QueryRow(`SELECT id,issuer,subject,email,name,COALESCE(avatar_seed,''),COALESCE(is_admin,0),created_at FROM users WHERE id=?`, id))
+	return scanUser(s.db.QueryRow(`SELECT id,issuer,subject,email,name,COALESCE(avatar_seed,''),COALESCE(is_admin,0),created_at FROM users WHERE issuer=? AND subject=?`, issuer, subject))
 }
 
 func (s *SQLiteStore) GetUser(id string) (model.User, error) {
@@ -102,15 +96,22 @@ func (s *SQLiteStore) CreateBoardWithOwner(title, ownerID, visibility string) (m
 	if err != nil {
 		return model.Board{}, err
 	}
-	var n int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM boards`).Scan(&n); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
 		return model.Board{}, err
 	}
-	b := model.NewBoard(title, n)
+	defer tx.Rollback()
+	pos, err := nextPosition(tx, "boards", "")
+	if err != nil {
+		return model.Board{}, err
+	}
+	b := model.NewBoard(title, pos)
 	b.OwnerID, b.Visibility = ownerID, vis
-	_, err = s.db.Exec(`INSERT INTO boards(id,title,background,position,owner_id,visibility,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
-		b.ID, b.Title, b.Background, b.Position, b.OwnerID, b.Visibility, ts(b.CreatedAt), ts(b.UpdatedAt))
-	return b, err
+	if _, err := tx.Exec(`INSERT INTO boards(id,title,background,position,owner_id,visibility,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)`,
+		b.ID, b.Title, b.Background, b.Position, b.OwnerID, b.Visibility, ts(b.CreatedAt), ts(b.UpdatedAt)); err != nil {
+		return model.Board{}, err
+	}
+	return b, tx.Commit()
 }
 
 func (s *SQLiteStore) SetBoardVisibility(id, visibility string) (model.Board, error) {
@@ -125,7 +126,7 @@ func (s *SQLiteStore) SetBoardVisibility(id, visibility string) (model.Board, er
 	if n, _ := res.RowsAffected(); n == 0 {
 		return model.Board{}, fmt.Errorf("board not found")
 	}
-	return s.getBoard(id)
+	return getBoard(s.db, id)
 }
 
 func (s *SQLiteStore) SetBoardOwner(id, ownerID string) (model.Board, error) {
@@ -136,7 +137,7 @@ func (s *SQLiteStore) SetBoardOwner(id, ownerID string) (model.Board, error) {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return model.Board{}, fmt.Errorf("board not found")
 	}
-	return s.getBoard(id)
+	return getBoard(s.db, id)
 }
 
 func (s *SQLiteStore) ListBoardMembers(boardID string) ([]model.BoardMember, error) {
@@ -216,6 +217,13 @@ func (s *SQLiteStore) GetSession(tokenHash string) (model.Session, error) {
 
 func (s *SQLiteStore) DeleteSession(tokenHash string) error {
 	_, err := s.db.Exec(`DELETE FROM sessions WHERE token_hash=?`, tokenHash)
+	return err
+}
+
+// DeleteUserSessions revokes every session for userID (admin demotion).
+// No matching sessions is not an error.
+func (s *SQLiteStore) DeleteUserSessions(userID string) error {
+	_, err := s.db.Exec(`DELETE FROM sessions WHERE user_id=?`, userID)
 	return err
 }
 

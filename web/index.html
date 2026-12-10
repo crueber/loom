@@ -20,8 +20,8 @@
       <button id="usermenu-btn" aria-haspopup="menu" aria-expanded="false" aria-controls="usermenu-pop" title="Account menu">Menu</button>
       <div class="usermenu-pop" id="usermenu-pop" role="menu" aria-label="Account menu" hidden></div>
     </div>
-    <button id="auth-btn" title="Log in / out via OIDC" style="display:none" hidden>Login</button>
-    <button id="settings-btn" title="Settings (language, import, OIDC provider, auth toggles)" style="display:none" hidden>Settings</button>
+    <button id="auth-btn" title="Log in / out via OIDC" hidden>Login</button>
+    <button id="settings-btn" title="Settings (language, import, OIDC provider, auth toggles)" hidden>Settings</button>
   </div>
   </div>
   <button id="nav-right" class="navtoggle" aria-label="Board controls menu" aria-expanded="false" title="Menu">☰</button>
@@ -29,7 +29,11 @@
 <div id="creator"></div>
 <main id="board"></main>
 <script>window.__BOOTSTRAP_DATA__=/*__BOOTSTRAP_DATA__*/null;</script>
-<script src="/app.js" defer></script>
+<!-- ES modules: bare "loom/*" specifiers resolve here (no bundler).
+     The server fills the map + preloads from web/js at startup. -->
+<script type="importmap">/*__IMPORTMAP__*/</script>
+<!--__MODULEPRELOAD__-->
+<script type="module" src="/app.js"></script>
 <script>
 if ('serviceWorker' in navigator) { navigator.serviceWorker.register('/sw.js').catch(function(){}); }
 </script>

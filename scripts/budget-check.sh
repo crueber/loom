@@ -1,14 +1,24 @@
 #!/bin/sh
-# Bundle budget gate: initial JS (app.js) must stay <= 50KB gzipped.
-# Fails CI over budget. Editor/dnd/image-upload chunks are split out of
-# the initial payload by design (vanilla shell; heavy modules lazy-load).
+# Bundle budget gate: initial JS must stay <= 50KB gzip.
+# The app ships as native ES modules (web/app.js + web/js/*.js), so the
+# gate sums every file a cold load fetches — splitting a module must not
+# hide bytes behind the entry file. Fails CI over budget.
 set -eu
 BUDGET_KB="${BUDGET_KB:-50}"
-FILE="${1:-web/app.js}"
-SIZE=$(gzip -c "$FILE" | wc -c)
-KB=$(awk "BEGIN {printf \"%.1f\", $SIZE/1024}")
-echo "app.js gzip: ${SIZE} bytes (${KB} KB), budget: ${BUDGET_KB} KB"
-if [ "$SIZE" -gt $((BUDGET_KB * 1024)) ]; then
+if [ "$#" -gt 0 ]; then
+  FILES="$*"
+else
+  FILES="web/app.js web/js/*.js"
+fi
+TOTAL=0
+for f in $FILES; do
+  [ -f "$f" ] || { echo "budget-check: missing $f" >&2; exit 1; }
+  SIZE=$(gzip -c "$f" | wc -c)
+  TOTAL=$((TOTAL + SIZE))
+done
+KB=$(awk "BEGIN {printf \"%.1f\", $TOTAL/1024}")
+echo "initial JS gzip: ${TOTAL} bytes (${KB} KB), budget: ${BUDGET_KB} KB"
+if [ "$TOTAL" -gt $((BUDGET_KB * 1024)) ]; then
   echo "BUDGET EXCEEDED: initial JS over ${BUDGET_KB}KB gzip" >&2
   exit 1
 fi

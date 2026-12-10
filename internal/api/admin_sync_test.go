@@ -3,6 +3,7 @@ package api
 import (
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/crueber/loom/internal/store"
 )
@@ -72,9 +73,28 @@ func TestSyncAdminOnLogin(t *testing.T) {
 			if b, err = st.SetUserAdmin(b.ID, true); err != nil {
 				t.Fatal(err)
 			}
+			// Two live sessions for the future demoted admin, one for the
+			// remaining admin: demotion must revoke exactly the former.
+			expires := time.Now().Add(time.Hour)
+			for _, h := range []string{"b1-" + name, "b2-" + name} {
+				if _, err := st.CreateSession(b.ID, h, expires); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := st.CreateSession(a.ID, "a1-"+name, expires); err != nil {
+				t.Fatal(err)
+			}
 			b, err = syncAdminOnLogin(st, b, nil)
 			if err != nil || b.IsAdmin {
 				t.Fatalf("%s: second admin without group must demote: %+v %v", name, b, err)
+			}
+			for _, h := range []string{"b1-" + name, "b2-" + name} {
+				if _, err := st.GetSession(h); err == nil {
+					t.Fatalf("%s: demoted admin session %q not revoked", name, h)
+				}
+			}
+			if _, err := st.GetSession("a1-" + name); err != nil {
+				t.Fatalf("%s: remaining admin session revoked: %v", name, err)
 			}
 		}
 	})

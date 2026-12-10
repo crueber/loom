@@ -17,9 +17,10 @@ import (
 
 // Limits.
 const (
-	MaxUploadBytes = 12 << 20 // 12MB
-	MaxDimension   = 8000     // decode guard
-	ThumbEdge      = 480      // thumbnail long edge
+	MaxUploadBytes = 12 << 20   // 12MB
+	MaxDimension   = 8000       // decode guard (per edge)
+	MaxPixels      = 40_000_000 // decode guard (width*height)
+	ThumbEdge      = 480        // thumbnail long edge
 	ThumbQuality   = 80
 )
 
@@ -41,14 +42,26 @@ func Process(raw []byte, claimedType string) (Processed, error) {
 	if len(raw) == 0 || len(raw) > MaxUploadBytes {
 		return Processed{}, fmt.Errorf("image must be 1B..12MB")
 	}
-	img, format, err := image.Decode(bytes.NewReader(raw))
+	// DecodeConfig reads only the header: reject absurd declared
+	// dimensions and pixel counts before the full decode allocates the
+	// pixel buffer.
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(raw))
+	if err != nil {
+		return Processed{}, fmt.Errorf("unsupported image (jpeg/png/gif only): %w", err)
+	}
+	if err := checkDimensions(cfg.Width, cfg.Height); err != nil {
+		return Processed{}, err
+	}
+	img, _, err := image.Decode(bytes.NewReader(raw))
 	if err != nil {
 		return Processed{}, fmt.Errorf("unsupported image (jpeg/png/gif only): %w", err)
 	}
 	b := img.Bounds()
 	w, h := b.Dx(), b.Dy()
-	if w <= 0 || h <= 0 || w > MaxDimension || h > MaxDimension {
-		return Processed{}, fmt.Errorf("bad image dimensions %dx%d", w, h)
+	// Defense in depth: the decoder's reported config must agree with
+	// the decoded bounds.
+	if err := checkDimensions(w, h); err != nil {
+		return Processed{}, err
 	}
 	tw, th := thumbSize(w, h, ThumbEdge)
 	thumb := image.NewRGBA(image.Rect(0, 0, tw, th))
@@ -72,12 +85,41 @@ func Process(raw []byte, claimedType string) (Processed, error) {
 	}, nil
 }
 
+// checkDimensions rejects non-positive, over-long-edge, and
+// over-pixel-budget images before any allocation happens.
+func checkDimensions(w, h int) error {
+	if w <= 0 || h <= 0 || w > MaxDimension || h > MaxDimension {
+		return fmt.Errorf("bad image dimensions %dx%d", w, h)
+	}
+	if w*h > MaxPixels {
+		return fmt.Errorf("image too large %dx%d (max %d pixels)", w, h, MaxPixels)
+	}
+	return nil
+}
+
 func thumbSize(w, h, edge int) (int, int) {
+	if edge < 1 {
+		edge = 1
+	}
+	if w <= 0 || h <= 0 {
+		return 1, 1
+	}
 	if w <= edge && h <= edge {
 		return w, h
 	}
+	var tw, th int
 	if w >= h {
-		return edge, h * edge / w
+		tw, th = edge, h*edge/w
+	} else {
+		tw, th = w*edge/h, edge
 	}
-	return w * edge / h, edge
+	// A very thin image rounds the short edge to 0; keep it at least 1
+	// so image.NewRGBA never gets an empty rectangle.
+	if tw < 1 {
+		tw = 1
+	}
+	if th < 1 {
+		th = 1
+	}
+	return tw, th
 }

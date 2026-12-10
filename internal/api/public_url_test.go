@@ -8,10 +8,15 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/crueber/loom/internal/auth"
 )
 
 // OSS-137: configurable public base URL + callback display.
 func TestPublicURLSettingsAndLogin(t *testing.T) {
+	old := auth.AllowInsecureHTTP
+	auth.AllowInsecureHTTP = true
+	t.Cleanup(func() { auth.AllowInsecureHTTP = old })
 	_, mux := newTestServer(t)
 	var prov *httptest.Server
 	prov = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

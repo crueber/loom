@@ -5,3 +5,5 @@ loom-test
 verify*.db*
 verify*.log
 verify*.pid
+# Local agent session state (OpenCode)
+.opencode/

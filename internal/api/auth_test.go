@@ -37,6 +37,9 @@ func authFixture(t *testing.T) (*Handler, *http.ServeMux, map[string]string) {
 		return u, raw
 	}
 	owner, ownerTok := mkUser("owner", "owner@test")
+	if _, err := st.SetUserAdmin(owner.ID, true); err != nil {
+		t.Fatal(err)
+	}
 	editor, editorTok := mkUser("editor", "editor@test")
 	viewer, viewerTok := mkUser("viewer", "viewer@test")
 	_, outsiderTok := mkUser("outsider", "outsider@test")
@@ -85,6 +88,7 @@ func doAuth(t *testing.T, mux *http.ServeMux, method, path string, body any, tok
 		r = bytes.NewReader(b)
 	}
 	req := httptest.NewRequest(method, path, r)
+	req.RemoteAddr = "127.0.0.1:1234"
 	if tok != "" {
 		req.AddCookie(&http.Cookie{Name: auth.SessionCookie, Value: tok})
 	}
@@ -275,6 +279,9 @@ func TestMembersAndSettingsAndMe(t *testing.T) {
 }
 
 func TestAuthTestEndpoint(t *testing.T) {
+	old := auth.AllowInsecureHTTP
+	auth.AllowInsecureHTTP = true
+	t.Cleanup(func() { auth.AllowInsecureHTTP = old })
 	_, mux := newTestServer(t)
 	// Fake provider serving a discovery doc whose issuer matches.
 	var prov *httptest.Server
